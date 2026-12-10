@@ -131,3 +131,7 @@ Applied migration 20261210190440_ReserveAdmissionDrainHeadroom to development SQ
 ## TX02 measured stream rotation under TCP faults
 
 TX02_ROTATION_LOAD_REPORT.md records three successful single-node development drains with a margin of three attempts and a control with a margin of two that stopped with one event pending. The 12-event, 24-part fixture injected three TCP resets after broker append and verified every source offset against SQL. Six extra SQL slots were needed for this fault pattern. Deployment topology parity and production sizing remain open. The ordinary rotation regression, Release build and all 12 solution tests passed.
+
+## TX02 deployment topology preflight
+
+TX02_DEPLOYMENT_TOPOLOGY_REPORT.md records the deployment-equivalence gate. Development RabbitMQ exposes one running node and one host; no Docker/Podman or independently provisioned three-host test cluster is available, and free RAM was about 0.98 GiB. The topology preflight returned exit code 2 as expected. The 12-event scenarios were repeated: margin 3 drained, margin 2 stopped safely, and three lost confirms consumed three attempts. Release build had zero warnings and all 12 solution tests passed. No node/quorum failure or target-load measurement was possible. Deployment replay allowance remains unselected; no production default changed.
