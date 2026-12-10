@@ -10,7 +10,7 @@
 | API `/health/live` | HTTP 200 |
 | API `/health/ready` | HTTP 503؛ مطابق پیاده‌سازی فعلی |
 | پذیرش داخلی بدون اعتبارنامه | HTTP 401 |
-| SQL توسعه | `SmsGatewayDB` متصل؛ ۱۳ مایگریشن، آخرین `PauseAdmissionForStreamRotation` |
+| SQL توسعه | `SmsGatewayDB` متصل؛ ۱۴ مایگریشن، آخرین `ReserveAdmissionDrainHeadroom` |
 | Outbox توسعه | ۷ pending، صفر published؛ شامل رویدادهای آزمون دستی |
 | RabbitMQ توسعه | سرویس فعال؛ جریان `smsgateway_tx02_dev` در وضعیت running |
 | بازپخش پس از گم‌شدن تأیید برنامه | یک پیام در broker؛ Outbox pending ماند |

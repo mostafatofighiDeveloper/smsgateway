@@ -28,8 +28,8 @@ internal static class StreamRotationTest
         await using var db = new SqlConnection(connection);
         await db.OpenAsync();
         var authorities = new SqlStreamPublisherAuthorityStore(connection);
-        await ProvisionSqlAsync(db, oldOwner, authorities, source, sourceIncarnation);
-        await ProvisionSqlAsync(db, newOwner, authorities, next, nextIncarnation);
+        await ProvisionSqlAsync(db, oldOwner, authorities, source, sourceIncarnation, capacity: 5);
+        await ProvisionSqlAsync(db, newOwner, authorities, next, nextIncarnation, capacity: 50);
 
         await using var setup = new SqlCommand("""
             INSERT customer.Tenants(Code, DisplayName) VALUES (@producer, N'TX02 rotation fixture');
@@ -66,6 +66,7 @@ internal static class StreamRotationTest
                 await WriteMarkerAsync(system, next, nextIncarnation, timeout);
                 var admission = new SqlAdmission(connection);
                 var old = await AdmitAsync("old");
+                await RequirePausedAsync(); // Capacity guard rejects new work before an operator pauses the route.
                 var oldPending = new SqlPendingOutbox(connection, source);
                 var newPending = new SqlPendingOutbox(connection, next);
                 var oldEvent = (await oldPending.ReadPendingIdsAsync(10, default)).Single();
@@ -162,15 +163,16 @@ internal static class StreamRotationTest
     }
 
     private static async Task ProvisionSqlAsync(SqlConnection db, BrokerFenceFixture fixture,
-        SqlStreamPublisherAuthorityStore authorities, string producer, Guid incarnation)
+        SqlStreamPublisherAuthorityStore authorities, string producer, Guid incarnation, int capacity)
     {
         await using var command = new SqlCommand("INSERT integration.StreamProducers VALUES (@producer, @producer, 1);", db);
         command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
         await command.ExecuteNonQueryAsync();
         await fixture.RegisterAuthorityAsync(db, producer);
         await authorities.RegisterIncarnationAsync(producer, incarnation, default);
-        command.CommandText = "INSERT integration.StreamRelayBudgets (Incarnation, Capacity) VALUES (@incarnation, 50);";
+        command.CommandText = "INSERT integration.StreamRelayBudgets (Incarnation, Capacity) VALUES (@incarnation, @capacity);";
         command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+        command.Parameters.Add("@capacity", SqlDbType.Int).Value = capacity;
         await command.ExecuteNonQueryAsync();
     }
 

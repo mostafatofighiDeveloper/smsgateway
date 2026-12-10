@@ -13,13 +13,13 @@ namespace SmsGateway.Infrastructure.Migrations
             migrationBuilder.Sql("""
                 ALTER TABLE integration.AdmissionPublisherRoutes ADD PausedAtUtc datetime2(3) NULL;
                 """);
-            const string routePredicate = "WHERE route.CustomerId = @CustomerId AND budget.Reserved";
-            if (!RouteAdmissionOutbox.AdmitDefinition.Contains(routePredicate, StringComparison.Ordinal))
-                throw new InvalidOperationException("The TX01 route predicate is missing from the preceding migration.");
-            migrationBuilder.Sql(RouteAdmissionOutbox.AdmitDefinition.Replace(routePredicate,
-                "WHERE route.CustomerId = @CustomerId AND route.PausedAtUtc IS NULL AND budget.Reserved",
-                StringComparison.Ordinal));
+            migrationBuilder.Sql(AdmitDefinition);
         }
+
+        internal static string AdmitDefinition => RouteAdmissionOutbox.AdmitDefinition.Replace(
+            "WHERE route.CustomerId = @CustomerId AND budget.Reserved",
+            "WHERE route.CustomerId = @CustomerId AND route.PausedAtUtc IS NULL AND budget.Reserved",
+            StringComparison.Ordinal);
 
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)

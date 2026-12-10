@@ -123,3 +123,7 @@ The --sql-stream-rotation integration scenario ran successfully against developm
 ## TX01 durable pause for stream rotation
 
 Applied 20261210185641_PauseAdmissionForStreamRotation to development SQL. Repeating the migration applied no changes. The --sql-stream-rotation test rejected switching an unpaused route, verified an idempotent pause across control objects, rejected new keys while allowing an old-key replay, and confirmed that a failed switch with pending events did not clear the pause. The old relay drained, the verified destination switched and cleared the pause atomically, and the same previously rejected new key was admitted on the destination. The admission-routing regression passed, the Release build had zero warnings, and all 12 solution tests passed.
+
+## TX01 drain and replay headroom
+
+Applied migration 20261210190440_ReserveAdmissionDrainHeadroom to development SQL. Repeating the migration applied no changes. The --sql-admission-routing test ran concurrent new admissions from two customers sharing the last admissible slot. Exactly one succeeded, the winner replayed with the same submission ID, and the losing request had no financial or Outbox effects. The --sql-stream-rotation test preserved capacity for an initial append and replay, then drained and switched to the verified destination. Release built with zero warnings and all 12 solution tests passed. Production sizing of the finite replay allowance and deployment topology verification remain open.

@@ -33,14 +33,15 @@ internal static class AdmissionRoutingTest
         var customer = (long)(await setup.ExecuteScalarAsync())!;
         var admission = new SqlAdmission(connectionString);
         var hash = SHA256.HashData("routing-integration-fixture"u8);
-        Task<AdmissionResult> AdmitAsync(byte[] digest) =>
-            admission.AdmitAsync(customer, "routing-test", "same-key", digest, "+12025550123",
+        Task<AdmissionResult> AdmitAsync(byte[] digest, long? forCustomer = null, string key = "same-key") =>
+            admission.AdmitAsync(forCustomer ?? customer, "routing-test", key, digest, "+12025550123",
                 """[{"Encoding":0,"Payload":"41"}]""", "IRR", 10, 1, default);
 
         await using var mutation = new SqlCommand { Connection = db };
         mutation.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
         mutation.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
         mutation.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = Guid.NewGuid();
+        mutation.Parameters.Add("@other", SqlDbType.BigInt).Value = 0L;
         try
         {
             await RequireUnavailableAsync();
@@ -54,7 +55,7 @@ internal static class AdmissionRoutingTest
             Console.WriteLine("MISSING_AND_EXHAUSTED_ROUTE_NO_CREDIT_OR_OUTBOX_EFFECTS");
 
             // Provision usable capacity for this test-only stream. No RabbitMQ stream or credentials are provisioned.
-            mutation.CommandText = "UPDATE integration.StreamRelayBudgets SET Capacity = 5 WHERE Incarnation = @incarnation;";
+            mutation.CommandText = "UPDATE integration.StreamRelayBudgets SET Capacity = 7 WHERE Incarnation = @incarnation;";
             await mutation.ExecuteNonQueryAsync();
             var pair = await Task.WhenAll(AdmitAsync(hash), AdmitAsync(hash));
             if (pair.Any(result => result.ErrorCode is not null || result.SubmissionId is null)
@@ -68,6 +69,31 @@ internal static class AdmissionRoutingTest
                 throw new InvalidOperationException("Route removal changed the durable idempotency outcome.");
             await RequireEffectsAsync(db, customer, producer, expected: 1);
             Console.WriteLine("ONE_SUBMISSION_ONE_RESERVATION_ONE_ASSIGNED_OUTBOX_REPLAY_STABLE");
+
+            mutation.CommandText = """
+                INSERT customer.Customers(TenantId, Code)
+                SELECT TenantId, @producer + '-other' FROM customer.Customers WHERE Id = @customer;
+                DECLARE @second bigint = SCOPE_IDENTITY();
+                INSERT customer.AdmissionCredit VALUES (@second, 'IRR', 100);
+                INSERT integration.AdmissionPublisherRoutes (CustomerId, ProducerName)
+                    VALUES (@customer, @producer), (@second, @producer);
+                UPDATE integration.StreamRelayBudgets SET Capacity = 9 WHERE Incarnation = @incarnation;
+                SELECT @second;
+                """;
+            var otherCustomer = (long)(await mutation.ExecuteScalarAsync())!;
+            mutation.Parameters["@other"].Value = otherCustomer;
+            var competing = await Task.WhenAll(AdmitAsync(hash, customer, "competing"),
+                AdmitAsync(hash, otherCustomer, "competing"));
+            if (competing.Count(result => result is { ErrorCode: null, IsReplay: false, SubmissionId: not null }) != 1
+                || competing.Count(result => result.ErrorCode == "publication_route_unavailable") != 1)
+                throw new InvalidOperationException("The shared stream admitted more work than its remaining drain capacity.");
+            var firstWon = competing[0].ErrorCode is null;
+            var winnerReplay = await AdmitAsync(hash, firstWon ? customer : otherCustomer, "competing");
+            if (!winnerReplay.IsReplay || winnerReplay.SubmissionId != competing[firstWon ? 0 : 1].SubmissionId)
+                throw new InvalidOperationException("The drain threshold prevented a valid replay.");
+            await RequireEffectsAsync(db, customer, producer, expected: firstWon ? 2 : 1);
+            await RequireEffectsAsync(db, otherCustomer, producer, expected: firstWon ? 0 : 1);
+            Console.WriteLine("SHARED_STREAM_CONCURRENT_ADMISSIONS_ONE_ALLOWED_DRAIN_AND_REPLAY_HEADROOM_PRESERVED");
         }
         finally { await RemoveRouteAsync(); }
 
@@ -80,7 +106,7 @@ internal static class AdmissionRoutingTest
 
         async Task RemoveRouteAsync()
         {
-            mutation.CommandText = "DELETE integration.AdmissionPublisherRoutes WHERE CustomerId = @customer;";
+            mutation.CommandText = "DELETE integration.AdmissionPublisherRoutes WHERE CustomerId IN (@customer, @other);";
             await mutation.ExecuteNonQueryAsync();
         }
     }
