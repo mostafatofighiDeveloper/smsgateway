@@ -141,3 +141,7 @@ The topology preflight now verifies read-only access to the SmsGatewayDB develop
 ## TX02 storage sample and renewed topology check
 
 Read-only development SQL inspection found 194 synthetic Parts with an average 2.8-byte payload and 114 OutboxEvents averaging 38 bytes; SQL data/log files each allocate 8 MiB. These are not representative customer data. A conditional one-hour estimate at 1,500 bytes/outbound part and 500 bytes/DLR yields 9.3 GB logical or 27.9 GB for three full broker replicas before overhead, SQL data/index/log and backups. No fixed deployment disk size was inferred. The topology preflight still returned exit code 2 with one RabbitMQ node and a ready development SQL schema; no node fault or deployment replay margin was measured.
+
+## TX02 in-memory three-host simulation
+
+Two application-level tests now drive the real OutboxPump and PublishOutboxEvent through an independent three-host, majority-gated in-memory journal. One injects a lost confirmation after quorum append followed by one host failure and idempotent replay. The other injects a minority network partition and a second host failure, preserving pending events until quorum returns. Both passed. This does not run RabbitMQ, SQL, disk or target load and does not qualify as deployment topology evidence; deployment replay allowance remains unselected.
