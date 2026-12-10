@@ -21,9 +21,15 @@ var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD")
     ?? throw new InvalidOperationException("TX02_RABBIT_PASSWORD is required.");
 var timeout = TimeSpan.FromSeconds(15);
 var directConfig = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password };
-if (args is ["--sql-stream-rotation"])
+if (args is ["--sql-stream-rotation"] or ["--sql-stream-rotation-load"] or ["--sql-stream-rotation-load-short"])
 {
-    await StreamRotationTest.RunAsync(directConfig, endpoint, timeout);
+    int? replayAllowance = args[0] switch
+    {
+        "--sql-stream-rotation-load" => 3,
+        "--sql-stream-rotation-load-short" => 2,
+        _ => null
+    };
+    await StreamRotationTest.RunAsync(directConfig, endpoint, timeout, replayAllowance);
     return;
 }
 

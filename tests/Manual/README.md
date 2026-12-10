@@ -37,3 +37,5 @@
 آزمون به `TX02_SQL_CONNECTION` در دیتابیس توسعه و مایگریشن `ReserveAdmissionDrainHeadroom` نیاز دارد. نبود مسیر، ظرفیت پر، بازپخش هم‌زمان و رقابت دو مشتری روی آخرین جایگاه قابل پذیرش را بررسی می‌کند. مسیرهای موقت پاک می‌شوند و سابقهٔ مالی مصنوعی برای ممیزی در دیتابیس توسعه می‌ماند. آزمون به RabbitMQ یا ارسال پیامک نیاز ندارد.
 
 فرمان `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --sql-stream-rotation` تعویض مسیر دو Stream موقت را روی SQL و RabbitMQ توسعه می‌سنجد. آزمون به مایگریشن `PauseAdmissionForStreamRotation` نیاز دارد و هویت اشتباه مقصد، توقف پذیرش تازه، بازپخش درخواست قبلی و ازسرگیری پذیرش پس از تخلیه را بررسی می‌کند. مسیر موقت، حساب‌ها و Streamها پاک می‌شوند و سابقهٔ SQL مصنوعی برای ممیزی باقی می‌ماند.
+
+گزینه‌های `--sql-stream-rotation-load` و `--sql-stream-rotation-load-short` بار ترکیبی و سه قطع TCP را با حاشیهٔ سه و دو تلاش می‌سنجند. هر دو به مایگریشن `ReserveAdmissionDrainHeadroom` نیاز دارند. جزئیات اندازه‌گیری و محدودیت‌ها در [گزارش گردش با بار](/TX02_ROTATION_LOAD_REPORT.md) آمده‌اند.

@@ -127,3 +127,7 @@ Applied 20261210185641_PauseAdmissionForStreamRotation to development SQL. Repea
 ## TX01 drain and replay headroom
 
 Applied migration 20261210190440_ReserveAdmissionDrainHeadroom to development SQL. Repeating the migration applied no changes. The --sql-admission-routing test ran concurrent new admissions from two customers sharing the last admissible slot. Exactly one succeeded, the winner replayed with the same submission ID, and the losing request had no financial or Outbox effects. The --sql-stream-rotation test preserved capacity for an initial append and replay, then drained and switched to the verified destination. Release built with zero warnings and all 12 solution tests passed. Production sizing of the finite replay allowance and deployment topology verification remain open.
+
+## TX02 measured stream rotation under TCP faults
+
+TX02_ROTATION_LOAD_REPORT.md records three successful single-node development drains with a margin of three attempts and a control with a margin of two that stopped with one event pending. The 12-event, 24-part fixture injected three TCP resets after broker append and verified every source offset against SQL. Six extra SQL slots were needed for this fault pattern. Deployment topology parity and production sizing remain open. The ordinary rotation regression, Release build and all 12 solution tests passed.

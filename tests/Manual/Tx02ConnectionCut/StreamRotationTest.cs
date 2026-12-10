@@ -9,7 +9,8 @@ using SmsGateway.Infrastructure;
 
 internal static class StreamRotationTest
 {
-    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout)
+    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
+        int? replayAllowance)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -28,7 +29,9 @@ internal static class StreamRotationTest
         await using var db = new SqlConnection(connection);
         await db.OpenAsync();
         var authorities = new SqlStreamPublisherAuthorityStore(connection);
-        await ProvisionSqlAsync(db, oldOwner, authorities, source, sourceIncarnation, capacity: 5);
+        var sourceCapacity = replayAllowance is int allowance ? 1 + 2 * (StreamRotationLoadTest.Events + allowance) : 5;
+        await ProvisionSqlAsync(db, oldOwner, authorities, source, sourceIncarnation,
+            capacity: sourceCapacity, replayAllowance: replayAllowance ?? 1);
         await ProvisionSqlAsync(db, newOwner, authorities, next, nextIncarnation, capacity: 50);
 
         await using var setup = new SqlCommand("""
@@ -36,7 +39,7 @@ internal static class StreamRotationTest
             DECLARE @tenant bigint = SCOPE_IDENTITY();
             INSERT customer.Customers(TenantId, Code) VALUES (@tenant, @producer);
             DECLARE @customer bigint = SCOPE_IDENTITY();
-            INSERT customer.AdmissionCredit VALUES (@customer, 'IRR', 100);
+            INSERT customer.AdmissionCredit VALUES (@customer, 'IRR', 10000);
             INSERT integration.AdmissionPublisherRoutes (CustomerId, ProducerName) VALUES (@customer, @producer);
             SELECT @customer;
             """, db);
@@ -64,6 +67,12 @@ internal static class StreamRotationTest
                 await system.DeleteStream(next);
                 await system.CreateStream(new StreamSpec(next));
                 await WriteMarkerAsync(system, next, nextIncarnation, timeout);
+                if (replayAllowance is int margin)
+                {
+                    await StreamRotationLoadTest.RunAsync(connection, db, system, customer, source, next,
+                        sourceIncarnation, oldOwner.OriginalConfig, newOwner.OriginalConfig, endpoint, margin);
+                    return;
+                }
                 var admission = new SqlAdmission(connection);
                 var old = await AdmitAsync("old");
                 await RequirePausedAsync(); // Capacity guard rejects new work before an operator pauses the route.
@@ -163,16 +172,20 @@ internal static class StreamRotationTest
     }
 
     private static async Task ProvisionSqlAsync(SqlConnection db, BrokerFenceFixture fixture,
-        SqlStreamPublisherAuthorityStore authorities, string producer, Guid incarnation, int capacity)
+        SqlStreamPublisherAuthorityStore authorities, string producer, Guid incarnation, int capacity, int replayAllowance = 1)
     {
         await using var command = new SqlCommand("INSERT integration.StreamProducers VALUES (@producer, @producer, 1);", db);
         command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
         await command.ExecuteNonQueryAsync();
         await fixture.RegisterAuthorityAsync(db, producer);
         await authorities.RegisterIncarnationAsync(producer, incarnation, default);
-        command.CommandText = "INSERT integration.StreamRelayBudgets (Incarnation, Capacity) VALUES (@incarnation, @capacity);";
+        command.CommandText = """
+            INSERT integration.StreamRelayBudgets (Incarnation, Capacity, ReplayAllowance)
+            VALUES (@incarnation, @capacity, @allowance);
+            """;
         command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
         command.Parameters.Add("@capacity", SqlDbType.Int).Value = capacity;
+        command.Parameters.Add("@allowance", SqlDbType.Int).Value = replayAllowance;
         await command.ExecuteNonQueryAsync();
     }
 
