@@ -24,6 +24,9 @@ public sealed class PublishOutboxEvent(IPublicationStore store, IConfirmedJourna
         if (publication is null)
             return false;
 
+        if (publication.EventId != eventId || publication.SchemaVersion <= 0 || string.IsNullOrWhiteSpace(publication.Envelope))
+            throw new InvalidOperationException("Invalid persisted outbox event.");
+
         var position = await journal.AppendConfirmedAsync(publication, cancellationToken);
         if (position.Incarnation == Guid.Empty || position.Offset < 0
             || string.IsNullOrWhiteSpace(position.Partition) || position.Partition.Length > 128)
