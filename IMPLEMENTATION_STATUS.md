@@ -41,3 +41,5 @@ HTTPS verification completed through foreground Kestrel on localhost with the tr
 TX02 application boundary and SQL store/migration implemented. Event envelope expands persisted parts and quote. SQL development probe used an isolated synthetic event, verified confirmed position, same-position replay and rejection of conflicting position, then cleaned up. Release build clean; 8 tests and architecture check passed. A live RabbitMQ Streams adapter and polling worker are pending. The probe did not publish to RabbitMQ.
 
 RabbitMQ.Client 7.3.0 quorum publication prototype compiles with publisher confirmations and mandatory routing. The adapter deliberately refuses to return a JournalPosition because quorum confirmation alone does not prove a stable stream offset or duplicate suppression. It is not wired into the API. Release build passed; runtime broker and crash-boundary tests remain.
+
+Safety correction: RabbitConfirmedJournal now rejects unsupported publication before any RabbitMQ side effect. Build Release passed with zero warnings/errors. Stable stream publishing remains pending.
