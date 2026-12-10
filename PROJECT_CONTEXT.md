@@ -22,3 +22,5 @@ TX01 SQL core runs through messaging.Admit. Next wire authenticated input, canon
 TX02 ordering risk recorded in TX02_ORDERING.md. Do not wire RabbitMQ Streams until publishing ID allocation and single-producer send order are coupled and fault-tested.
 
 The local TCP reset and same-ID replay test passes in `tests/Manual/Tx02ConnectionCut`. Its SQL ownership mode confirmed that the replacement can take the SQL lock and replay the pending event while the previous publisher still has broker access. Fencing before ownership transfer remains a TX02 release gate.
+
+The fenced mode of that test passes on single-node development RabbitMQ. An external operator revokes the old dedicated account and verifies that its connections are gone before authorizing the next generation. The operational TX02 relay still needs durable generation evidence and journal integration.

@@ -10,7 +10,7 @@ internal sealed class ConfirmationCutRelay : IAsyncDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly TaskCompletionSource cut = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource intercepted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource? release;
+    private readonly TaskCompletionSource<bool>? release;
     private readonly Task running;
 
     public ConfirmationCutRelay(IPEndPoint broker, bool pauseConfirmation = false)
@@ -25,7 +25,8 @@ internal sealed class ConfirmationCutRelay : IAsyncDisposable
     public Task Cut => cut.Task;
     public Task ConfirmationIntercepted => intercepted.Task;
 
-    public void ReleaseConfirmation() => release?.TrySetResult();
+    public void ReleaseConfirmation() => release?.TrySetResult(true);
+    public void DiscardConfirmation() => release?.TrySetResult(false);
 
     private async Task RunAsync(IPEndPoint broker)
     {
@@ -100,7 +101,8 @@ internal sealed class ConfirmationCutRelay : IAsyncDisposable
                 }
 
                 intercepted.TrySetResult();
-                await release.Task.WaitAsync(token);
+                if (!await release.Task.WaitAsync(token))
+                    continue;
             }
 
             await target.WriteAsync(header, token);

@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Net;
 using System.Text;
 using RabbitMQ.Stream.Client;
@@ -16,14 +15,14 @@ var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD")
     ?? throw new InvalidOperationException("TX02_RABBIT_PASSWORD is required.");
 var timeout = TimeSpan.FromSeconds(15);
 var directConfig = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password };
-if (args is ["--sql-ownership"])
+if (args is ["--sql-ownership"] or ["--sql-ownership-fenced"])
 {
-    await SqlOwnershipTest.RunAsync(directConfig, endpoint, timeout);
+    await SqlOwnershipTest.RunAsync(directConfig, endpoint, timeout, fenced: args[0] == "--sql-ownership-fenced");
     return;
 }
 
 if (args.Length != 0)
-    throw new ArgumentException("Expected no arguments or --sql-ownership.");
+    throw new ArgumentException("Expected no arguments, --sql-ownership or --sql-ownership-fenced.");
 
 var direct = await StreamSystem.Create(directConfig);
 try
@@ -88,27 +87,8 @@ try
         }
         finally { await recovery.Close(); }
 
-        var seen = new List<string>();
-        var contents = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var consumer = await direct.CreateRawConsumer(new RawConsumerConfig(stream)
-        {
-            OffsetSpec = new OffsetTypeFirst(),
-            MessageHandler = (_, _, message) =>
-            {
-                var body = Encoding.UTF8.GetString(message.Data.Contents.ToArray());
-                seen.Add(body);
-                if (body == marker) contents.TrySetResult(seen.ToArray());
-                return Task.CompletedTask;
-            }
-        });
-        try
-        {
-            var messages = await contents.Task.WaitAsync(timeout);
-            if (!messages.SequenceEqual([payload, marker]))
-                throw new InvalidOperationException("Replay did not leave exactly one copy before the marker.");
-            Console.WriteLine("REPLAY_CONFIRMED_SINGLE_COPY_VERIFIED");
-        }
-        finally { await consumer.Close(); }
+        await StreamReplayCheck.RequireSingleCopyAsync(direct, stream, payload, marker, timeout);
+        Console.WriteLine("REPLAY_CONFIRMED_SINGLE_COPY_VERIFIED");
     }
     finally { await direct.DeleteStream(stream); }
 }

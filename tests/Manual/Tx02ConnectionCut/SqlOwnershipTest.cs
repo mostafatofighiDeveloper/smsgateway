@@ -9,8 +9,9 @@ internal static class SqlOwnershipTest
 {
     private const string LockUnavailable = "Producer is already owned by another session.";
     private const string Payload = "tx02-sql-ownership-test";
+    private const string EndOfStreamMarker = "tx02-fenced-replay-end";
 
-    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout)
+    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout, bool fenced)
     {
         var connectionString = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -33,6 +34,7 @@ internal static class SqlOwnershipTest
         await using var control = new SqlConnection(connectionString);
         await control.OpenAsync();
         var direct = await StreamSystem.Create(config);
+        await using var fence = fenced ? new BrokerFenceFixture(config, endpoint, eventId, stream, timeout) : null;
 
         try
         {
@@ -40,13 +42,16 @@ internal static class SqlOwnershipTest
             try
             {
                 await SetupAsync(control, eventId, producerName, stream);
+                if (fence is not null)
+                    await fence.ProvisionAsync();
                 var originalOwner = await originalIds.AcquireProducerAsync(producerName, default);
                 var terminated = false;
                 try
                 {
                     var publishingId = (ulong)await originalIds.GetOrAllocateAsync(eventId, producerName, stream, default);
                     await using var relay = new ConfirmationCutRelay(endpoint, pauseConfirmation: true);
-                    var original = await StreamSystem.Create(config with
+                    var originalConfig = fence?.OriginalConfig ?? config;
+                    var original = await StreamSystem.Create(originalConfig with
                     {
                         Endpoints = [relay.Endpoint],
                         AddressResolver = new AddressResolver(relay.Endpoint)
@@ -54,7 +59,15 @@ internal static class SqlOwnershipTest
                     try
                     {
                         var originalReceipt = NewReceipt();
-                        var sender = await original.CreateRawProducer(NewProducer(stream, producerName, publishingId, originalReceipt));
+                        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        var sender = await original.CreateRawProducer(NewProducer(stream, producerName, publishingId, originalReceipt) with
+                        {
+                            ConnectionClosedHandler = _ =>
+                            {
+                                disconnected.TrySetResult();
+                                return Task.CompletedTask;
+                            }
+                        });
                         try
                         {
                             await sender.Send(publishingId, EncodePayload());
@@ -66,29 +79,72 @@ internal static class SqlOwnershipTest
                             await using var replacementOwner = await replacementIds.AcquireProducerAsync(producerName, default);
                             Console.WriteLine("SQL_SESSION_TERMINATED_REPLACEMENT_LOCK_ACQUIRED");
 
+                            if (fence is not null)
+                            {
+                                // Keep the connection live while discarding its held confirm, so only the broker closes it.
+                                relay.DiscardConfirmation();
+                                await fence.TransferAsync(disconnected.Task);
+                            }
+
                             var replayId = (ulong)await replacementIds.GetOrAllocateAsync(eventId, producerName, stream, default);
                             if (replayId != publishingId)
                                 throw new InvalidOperationException("The new owner received a different publishing ID.");
 
                             var replacementReceipt = NewReceipt();
-                            var replacement = await direct.CreateRawProducer(NewProducer(stream, producerName, replayId, replacementReceipt));
+                            var markerReceipt = NewReceipt();
+                            var replacementSystem = fence is null ? direct : await StreamSystem.Create(fence.ReplacementConfig);
+                            IProducer? replacement = null;
                             try
                             {
+                                var markerId = replayId + 1;
+                                replacement = await replacementSystem.CreateRawProducer(new RawProducerConfig(stream)
+                                {
+                                    Reference = producerName,
+                                    ConfirmHandler = result =>
+                                    {
+                                        if (result.PublishingId == replayId) replacementReceipt.TrySetResult(result);
+                                        if (result.PublishingId == markerId) markerReceipt.TrySetResult(result);
+                                    }
+                                });
                                 if (await replacement.GetLastPublishingId() != replayId)
                                     throw new InvalidOperationException("The broker did not record the original publish.");
                                 await replacement.Send(replayId, EncodePayload());
                                 await RequireConfirmationAsync(replacementReceipt.Task, timeout);
                                 Console.WriteLine($"REPLACEMENT_REPLAY_CONFIRMED ID={replayId}");
 
-                                if (originalReceipt.Task.IsCompleted)
-                                    throw new InvalidOperationException("The original result arrived before the relay released it.");
-                                relay.ReleaseConfirmation();
-                                await RequireConfirmationAsync(originalReceipt.Task, timeout);
-                                if (await sender.GetLastPublishingId().WaitAsync(timeout) != publishingId)
-                                    throw new InvalidOperationException("The original broker connection could not read the publishing ID.");
-                                Console.WriteLine("ORIGINAL_OWNER_BROKER_CONNECTION_ALIVE_AFTER_SQL_HANDOFF");
+                                if (fence is null)
+                                {
+                                    if (originalReceipt.Task.IsCompleted)
+                                        throw new InvalidOperationException("The original result arrived before the relay released it.");
+                                    relay.ReleaseConfirmation();
+                                    await RequireConfirmationAsync(originalReceipt.Task, timeout);
+                                    if (await sender.GetLastPublishingId().WaitAsync(timeout) != publishingId)
+                                        throw new InvalidOperationException("The original broker connection could not read the publishing ID.");
+                                    Console.WriteLine("ORIGINAL_OWNER_BROKER_CONNECTION_ALIVE_AFTER_SQL_HANDOFF");
+                                }
+                                else
+                                {
+                                    if (originalReceipt.Task.IsCompletedSuccessfully && originalReceipt.Task.Result.Code == ResponseCode.Ok)
+                                        throw new InvalidOperationException("The original producer was unexpectedly confirmed.");
+                                    await replacement.Send(markerId, new Message(Encoding.UTF8.GetBytes(EndOfStreamMarker)));
+                                    await RequireConfirmationAsync(markerReceipt.Task, timeout);
+                                    await StreamReplayCheck.RequireSingleCopyAsync(direct, stream, Payload, EndOfStreamMarker, timeout);
+                                    Console.WriteLine("FENCED_REPLAY_SINGLE_COPY_VERIFIED");
+                                }
                             }
-                            finally { await replacement.Close(); }
+                            finally
+                            {
+                                try
+                                {
+                                    if (replacement is not null)
+                                        await replacement.Close();
+                                }
+                                finally
+                                {
+                                    if (fence is not null)
+                                        await replacementSystem.Close();
+                                }
+                            }
 
                             await RequirePendingAsync(control, eventId);
                             Console.WriteLine("OUTBOX_STILL_PENDING");
