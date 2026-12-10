@@ -4,7 +4,7 @@ References use IDs from DATABASE_DESIGN.md and the master prompt. Verify tenant 
 
 | Contract and precondition | Read/write and durability boundary | Replay, failure and acceptance case |
 |---|---|---|
-| TX01 Admission, valid authorized payload, credit and customer publication route | Lock the idempotency claim, registered route and account. Atomically write request, parts, quote, reserve, Outbox and assignment to the configured publisher. | Same key/hash returns the original request and assignment even if the route changes. A different hash conflicts. New admission without a usable route rolls back and returns 503. |
+| TX01 Admission, valid authorized payload, credit and customer publication route | Lock the idempotency claim, registered route and account. Atomically write request, parts, quote, reserve, Outbox and assignment to the configured publisher. | Same key/hash returns the original request and assignment while a route is paused or after it changes. A different hash conflicts. New admission without a usable, unpaused route rolls back and returns 503. |
 | TX02 Publication, committed outbox | Publish stable event to scoped stream; verify confirm/route, persist confirmation | Retry same ID after ambiguous confirmation; no dispatch or 202 before proof. Test lost confirm. |
 | TX03 Ready, confirmed unexpired part | Derive Redis index from journal; update scheduling state with version guard | Rebuild after eviction; index never authorizes fresh send on replay. |
 | TX04 Claim, eligible part and current owner | Compare-and-set scope epoch and part version; persist claim | Race cancellation/expiry; stale epoch rejected. |

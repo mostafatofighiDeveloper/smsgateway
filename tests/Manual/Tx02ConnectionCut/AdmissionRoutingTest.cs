@@ -45,7 +45,7 @@ internal static class AdmissionRoutingTest
         {
             await RequireUnavailableAsync();
             mutation.CommandText = """
-                INSERT integration.AdmissionPublisherRoutes VALUES (@customer, @producer);
+                INSERT integration.AdmissionPublisherRoutes (CustomerId, ProducerName) VALUES (@customer, @producer);
                 INSERT integration.StreamIncarnations (ProducerName, Incarnation) VALUES (@producer, @incarnation);
                 INSERT integration.StreamRelayBudgets (Incarnation, Capacity, Reserved) VALUES (@incarnation, 3, 3);
                 """;

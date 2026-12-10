@@ -119,3 +119,7 @@ Applied migration 20261210183725_RouteAdmissionOutbox to SmsGatewayDB. A second 
 ## TX02 drain-first stream rotation
 
 The --sql-stream-rotation integration scenario ran successfully against development SQL and RabbitMQ. An incorrect destination incarnation and a stale source route were rejected. A broker append without SQL confirmation blocked rotation, then the replay drained on the old stream without duplication. After cutover, the original request retained its submission and publication position, and the new request published on the verified destination. Release built without warnings and all 12 tests passed. Deployment topology testing and controlled admission quiescing before the drain remain open.
+
+## TX01 durable pause for stream rotation
+
+Applied 20261210185641_PauseAdmissionForStreamRotation to development SQL. Repeating the migration applied no changes. The --sql-stream-rotation test rejected switching an unpaused route, verified an idempotent pause across control objects, rejected new keys while allowing an old-key replay, and confirmed that a failed switch with pending events did not clear the pause. The old relay drained, the verified destination switched and cleared the pause atomically, and the same previously rejected new key was admitted on the destination. The admission-routing regression passed, the Release build had zero warnings, and all 12 solution tests passed.

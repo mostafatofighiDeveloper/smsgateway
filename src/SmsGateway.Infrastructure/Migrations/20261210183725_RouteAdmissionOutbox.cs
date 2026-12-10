@@ -15,7 +15,10 @@ public partial class RouteAdmissionOutbox : Migration
                     REFERENCES integration.StreamPublisherAuthorities(ProducerName)
             );
             """);
-        migrationBuilder.Sql("""
+        migrationBuilder.Sql(AdmitDefinition);
+    }
+
+    internal const string AdmitDefinition = """
                 CREATE OR ALTER PROCEDURE messaging.Admit
                     @CustomerId bigint, @ClientScope nvarchar(128), @Key nvarchar(128),
                     @RequestHash varbinary(32), @Recipient varchar(20), @Parts nvarchar(max),
@@ -108,8 +111,7 @@ public partial class RouteAdmissionOutbox : Migration
                         THROW;
                     END CATCH;
                 END;
-                """);
-    }
+                """;
 
     protected override void Down(MigrationBuilder migrationBuilder)
     {

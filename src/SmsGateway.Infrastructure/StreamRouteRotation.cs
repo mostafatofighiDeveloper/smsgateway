@@ -6,6 +6,22 @@ namespace SmsGateway.Infrastructure;
 
 public sealed class StreamRouteRotation(string connectionString)
 {
+    public async Task PauseAsync(long customerId, string expectedProducer, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(customerId);
+        ValidateProducer(expectedProducer);
+        await using var db = new SqlConnection(connectionString);
+        await db.OpenAsync(token);
+        await using var command = new SqlCommand("""
+            UPDATE integration.AdmissionPublisherRoutes SET PausedAtUtc = COALESCE(PausedAtUtc, SYSUTCDATETIME())
+            WHERE CustomerId = @customer AND ProducerName = @expected;
+            IF @@ROWCOUNT <> 1 THROW 51060, 'The current publication route changed', 1;
+            """, db);
+        command.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
+        command.Parameters.Add("@expected", SqlDbType.NVarChar, 128).Value = expectedProducer;
+        await command.ExecuteNonQueryAsync(token);
+    }
+
     public async Task SwitchAsync(long customerId, string expectedProducer, string destinationProducer,
         StreamSystemConfig destinationBroker, CancellationToken token)
     {
@@ -35,11 +51,13 @@ public sealed class StreamRouteRotation(string connectionString)
         await using var command = new SqlCommand("""
             SET XACT_ABORT ON;
             BEGIN TRANSACTION;
-            DECLARE @actual nvarchar(128);
-            SELECT @actual = ProducerName FROM integration.AdmissionPublisherRoutes WITH (XLOCK, HOLDLOCK)
+            DECLARE @actual nvarchar(128), @pausedAt datetime2(3);
+            SELECT @actual = ProducerName, @pausedAt = PausedAtUtc
+            FROM integration.AdmissionPublisherRoutes WITH (XLOCK, HOLDLOCK)
             WHERE CustomerId = @customer;
             IF @actual IS NULL OR @actual COLLATE Latin1_General_100_BIN2 <> @expected
                 THROW 51060, 'The current publication route changed', 1;
+            IF @pausedAt IS NULL THROW 51063, 'Pause admission before rotating the stream', 1;
             IF EXISTS (
                 SELECT 1 FROM messaging.Submissions s WITH (HOLDLOCK)
                 JOIN integration.OutboxEvents o WITH (HOLDLOCK) ON o.SubmissionId = s.Id
@@ -55,7 +73,8 @@ public sealed class StreamRouteRotation(string connectionString)
                   AND NOT EXISTS (SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
                     WHERE ProducerName = a.ProducerName AND CompletedAt IS NULL)
             ) THROW 51062, 'Destination authority or capacity could not be verified', 1;
-            UPDATE integration.AdmissionPublisherRoutes SET ProducerName = @destination WHERE CustomerId = @customer;
+            UPDATE integration.AdmissionPublisherRoutes
+            SET ProducerName = @destination, PausedAtUtc = NULL WHERE CustomerId = @customer;
             COMMIT;
             """, db);
         command.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;

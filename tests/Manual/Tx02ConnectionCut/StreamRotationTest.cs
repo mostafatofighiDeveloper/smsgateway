@@ -37,7 +37,7 @@ internal static class StreamRotationTest
             INSERT customer.Customers(TenantId, Code) VALUES (@tenant, @producer);
             DECLARE @customer bigint = SCOPE_IDENTITY();
             INSERT customer.AdmissionCredit VALUES (@customer, 'IRR', 100);
-            INSERT integration.AdmissionPublisherRoutes VALUES (@customer, @producer);
+            INSERT integration.AdmissionPublisherRoutes (CustomerId, ProducerName) VALUES (@customer, @producer);
             SELECT @customer;
             """, db);
         setup.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = source;
@@ -80,9 +80,24 @@ internal static class StreamRotationTest
                 try
                 {
                     await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
+                    throw new InvalidOperationException("Rotation was allowed before pausing admission.");
+                }
+                catch (SqlException error) when (error.Number == 51063) { }
+                await rotation.PauseAsync(customer, source, default);
+                // Recreate the control object to verify the pause is held in SQL rather than process memory.
+                rotation = new StreamRouteRotation(connection);
+                await rotation.PauseAsync(customer, source, default);
+                var pausedReplay = await AdmitAsync("old");
+                if (!pausedReplay.IsReplay || pausedReplay.SubmissionId != old.SubmissionId)
+                    throw new InvalidOperationException("Pausing admission changed the existing idempotency outcome.");
+                await RequirePausedAsync();
+                try
+                {
+                    await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
                     throw new InvalidOperationException("The rotation moved past an unconfirmed event.");
                 }
                 catch (SqlException error) when (error.Number == 51061) { }
+                await RequirePausedAsync();
                 if (!(await oldPending.ReadPendingIdsAsync(10, default)).SequenceEqual([oldEvent])
                     || (await newPending.ReadPendingIdsAsync(10, default)).Count != 0)
                     throw new InvalidOperationException("Rotation changed the old, pending assignment.");
@@ -111,14 +126,21 @@ internal static class StreamRotationTest
                     throw new InvalidOperationException("The destination did not publish its new event.");
                 await RequirePositionAsync(db, freshEvent, new JournalPosition(nextIncarnation, next, 1));
                 await RequirePositionAsync(db, oldEvent, initialPosition);
-                Console.WriteLine("WRONG_STREAM_REJECTED_PENDING_BLOCKED_STALE_ROUTE_REJECTED_OLD_DRAINED_NEW_STREAM_VERIFIED");
+                Console.WriteLine("PAUSED_NEW_ADMISSION_BLOCKED_REPLAY_SUCCEEDED_AND_VERIFIED_CUTOVER_RESUMED");
 
-                async Task<AdmissionResult> AdmitAsync(string key)
+                async Task RequirePausedAsync()
+                {
+                    var result = await AdmitAsync("new", allowUnavailable: true);
+                    if (result.ErrorCode != "publication_route_unavailable" || result.SubmissionId is not null)
+                        throw new InvalidOperationException("Fresh admission was not blocked while the route was paused.");
+                }
+
+                async Task<AdmissionResult> AdmitAsync(string key, bool allowUnavailable = false)
                 {
                     var result = await admission.AdmitAsync(customer, "rotation-fixture", key,
                         SHA256.HashData(Encoding.UTF8.GetBytes(key)), "+12025550123",
                         """[{"Encoding":0,"Payload":"41"}]""", "IRR", 10, 1, default);
-                    if (result.ErrorCode is not null)
+                    if (result.ErrorCode is not null && !allowUnavailable)
                         throw new InvalidOperationException($"Unexpected admission result: {result.ErrorCode}.");
                     return result;
                 }
