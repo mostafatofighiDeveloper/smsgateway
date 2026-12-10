@@ -5,6 +5,33 @@ namespace SmsGateway.Infrastructure;
 
 public sealed class SqlPublishingIdStore(string connectionString)
 {
+    public async Task<ProducerSessionLock> AcquireProducerAsync(string producerName, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(producerName) || producerName.Length > 128 || producerName != producerName.Trim())
+            throw new ArgumentException("Valid producer name required.", nameof(producerName));
+
+        var connection = new SqlConnection(connectionString);
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new SqlCommand("""
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock @Resource = @Resource,
+                    @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0;
+                SELECT @result;
+                """, connection);
+            command.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = "tx02-producer:" + producerName;
+            var result = (int)(await command.ExecuteScalarAsync(cancellationToken))!;
+            if (result < 0) throw new InvalidOperationException("Producer is already owned by another session.");
+            return new ProducerSessionLock(connection, producerName);
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
     public async Task<long> GetOrAllocateAsync(Guid eventId, string producerName, string streamName,
         CancellationToken cancellationToken)
     {
@@ -27,5 +54,33 @@ public sealed class SqlPublishingIdStore(string connectionString)
         return result is long publishingId && publishingId > 0
             ? publishingId
             : throw new InvalidOperationException("Publishing ID allocation returned no valid result.");
+    }
+}
+
+public sealed class ProducerSessionLock : IAsyncDisposable
+{
+    private readonly SqlConnection connection;
+    private readonly string producerName;
+
+    internal ProducerSessionLock(SqlConnection connection, string producerName)
+    {
+        this.connection = connection;
+        this.producerName = producerName;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (connection.State == ConnectionState.Open)
+            {
+                await using var command = new SqlCommand("""
+                    EXEC sys.sp_releaseapplock @Resource = @Resource, @LockOwner = 'Session';
+                    """, connection);
+                command.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = "tx02-producer:" + producerName;
+                await command.ExecuteNonQueryAsync();
+            }
+        }
+        finally { await connection.DisposeAsync(); }
     }
 }

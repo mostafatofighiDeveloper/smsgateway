@@ -40,6 +40,35 @@ catch (SqlException error) when (error.Number == 51044)
 {
     Console.WriteLine("MISMATCH_REJECTED");
 }
+var nextEventId = Guid.NewGuid();
+await using (var setupNext = new SqlCommand("""
+    INSERT integration.OutboxEvents(EventId, SubmissionId, EventType, SchemaVersion, Payload, CreatedAt, PublishedAt)
+    SELECT @next, SubmissionId, EventType, SchemaVersion, Payload, SYSUTCDATETIME(), NULL
+    FROM integration.OutboxEvents WHERE EventId = @first;
+    """, db))
+{
+    setupNext.Parameters.Add("@next", SqlDbType.UniqueIdentifier).Value = nextEventId;
+    setupNext.Parameters.Add("@first", SqlDbType.UniqueIdentifier).Value = eventId;
+    await setupNext.ExecuteNonQueryAsync();
+}
+try
+{
+    try
+    {
+        await ids.GetOrAllocateAsync(nextEventId, producerName, stream, default);
+        throw new Exception("A later event was allocated before the first Outbox confirmation.");
+    }
+    catch (SqlException error) when (error.Number == 51045)
+    {
+        Console.WriteLine("NEXT_EVENT_BLOCKED");
+    }
+}
+finally
+{
+    await using var cleanup = new SqlCommand("DELETE integration.OutboxEvents WHERE EventId = @next", db);
+    cleanup.Parameters.Add("@next", SqlDbType.UniqueIdentifier).Value = nextEventId;
+    await cleanup.ExecuteNonQueryAsync();
+}
 using var http = new HttpClient();
 http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(user + ":" + password)));
 async Task<int> CountAsync()
