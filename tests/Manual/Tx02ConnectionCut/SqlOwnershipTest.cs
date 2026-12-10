@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using Microsoft.Data.SqlClient;
 using RabbitMQ.Stream.Client;
+using SmsGateway.Application;
 using SmsGateway.Infrastructure;
 
 internal enum SqlOwnershipScenario
@@ -16,7 +17,6 @@ internal enum SqlOwnershipScenario
 internal static class SqlOwnershipTest
 {
     private const string LockUnavailable = "Producer is already owned by another session.";
-    private const string Payload = "tx02-sql-ownership-test";
     private const string EndOfStreamMarker = "tx02-fenced-replay-end";
 
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
@@ -29,6 +29,8 @@ internal static class SqlOwnershipTest
             throw new InvalidOperationException("The ownership test requires the development database SmsGatewayDB.");
 
         var eventId = Guid.NewGuid();
+        var payload = $"tx02-sql-ownership-test:{eventId:N}";
+        var streamIncarnation = Guid.NewGuid();
         var producerName = $"tx02-ownership-{eventId:N}";
         var stream = $"smsgateway-{producerName}";
         var ownerApp = $"{producerName}-original";
@@ -84,7 +86,7 @@ internal static class SqlOwnershipTest
                         });
                         try
                         {
-                            await sender.Send(publishingId, EncodePayload());
+                            await sender.Send(publishingId, Encode(payload));
                             await relay.ConfirmationIntercepted.WaitAsync(timeout);
                             await RequireSecondOwnerBlockedAsync(replacementIds, producerName);
 
@@ -112,6 +114,9 @@ internal static class SqlOwnershipTest
                             var replayId = (ulong)await replacementIds.GetOrAllocateAsync(eventId, producerName, stream, default);
                             if (replayId != publishingId)
                                 throw new InvalidOperationException("The new owner received a different publishing ID.");
+                            ulong? originalOffset = fence is null
+                                ? null
+                                : await StreamReplayCheck.ReadOffsetAsync(direct, stream, payload, timeout);
 
                             var replacementReceipt = NewReceipt();
                             var markerReceipt = NewReceipt();
@@ -131,7 +136,7 @@ internal static class SqlOwnershipTest
                                 });
                                 if (await replacement.GetLastPublishingId() != replayId)
                                     throw new InvalidOperationException("The broker did not record the original publish.");
-                                await replacement.Send(replayId, EncodePayload());
+                                await replacement.Send(replayId, Encode(payload));
                                 await RequireConfirmationAsync(replacementReceipt.Task, timeout);
                                 Console.WriteLine($"REPLACEMENT_REPLAY_CONFIRMED ID={replayId}");
 
@@ -151,7 +156,12 @@ internal static class SqlOwnershipTest
                                         throw new InvalidOperationException("The original producer was unexpectedly confirmed.");
                                     await replacement.Send(markerId, new Message(Encoding.UTF8.GetBytes(EndOfStreamMarker)));
                                     await RequireConfirmationAsync(markerReceipt.Task, timeout);
-                                    await StreamReplayCheck.RequireSingleCopyAsync(direct, stream, Payload, EndOfStreamMarker, timeout);
+                                    var replayOffset = await StreamReplayCheck.RequireSingleCopyAsync(direct, stream, payload, EndOfStreamMarker, timeout);
+                                    if (replayOffset != originalOffset)
+                                        throw new InvalidOperationException("Replay changed the observed journal offset.");
+                                    await RequirePendingAsync(control, eventId);
+                                    await VerifyPublicationEvidenceAsync(control, connectionString, eventId,
+                                        new JournalPosition(streamIncarnation, stream, checked((long)replayOffset)));
                                     Console.WriteLine("FENCED_REPLAY_SINGLE_COPY_VERIFIED");
                                 }
                             }
@@ -169,8 +179,11 @@ internal static class SqlOwnershipTest
                                 }
                             }
 
-                            await RequirePendingAsync(control, eventId);
-                            Console.WriteLine("OUTBOX_STILL_PENDING");
+                            if (fence is null)
+                            {
+                                await RequirePendingAsync(control, eventId);
+                                Console.WriteLine("OUTBOX_STILL_PENDING");
+                            }
                         }
                         finally
                         {
@@ -270,6 +283,7 @@ internal static class SqlOwnershipTest
             DELETE integration.StreamPublisherHandoffs WHERE ProducerName = @producer;
             DELETE integration.StreamPublisherAuthorities WHERE ProducerName = @producer;
             DELETE integration.StreamPublishingIds WHERE EventId = @eventId;
+            DELETE integration.PublicationConfirmations WHERE EventId = @eventId;
             DELETE integration.OutboxEvents WHERE EventId = @eventId;
             DELETE integration.StreamProducers WHERE ProducerName = @producer;
             """, control);
@@ -292,7 +306,36 @@ internal static class SqlOwnershipTest
         }
     };
 
-    private static Message EncodePayload() => new(Encoding.UTF8.GetBytes(Payload));
+    private static Message Encode(string payload) => new(Encoding.UTF8.GetBytes(payload));
+
+    private static async Task VerifyPublicationEvidenceAsync(SqlConnection control, string connectionString,
+        Guid eventId, JournalPosition position)
+    {
+        var store = new SqlPublicationStore(connectionString);
+        await store.ConfirmAsync(eventId, position, default);
+        await store.ConfirmAsync(eventId, position, default);
+        try
+        {
+            await store.ConfirmAsync(eventId, position with { Offset = position.Offset + 1 }, default);
+            throw new InvalidOperationException("SQL accepted conflicting journal evidence.");
+        }
+        catch (SqlException error) when (error.Number == 51031) { }
+
+        await using var command = new SqlCommand("""
+            SELECT COUNT(*) FROM integration.PublicationConfirmations confirmation
+            JOIN integration.OutboxEvents outbox ON outbox.EventId = confirmation.EventId
+            WHERE confirmation.EventId = @eventId AND outbox.PublishedAt = confirmation.ConfirmedAt
+              AND confirmation.StreamIncarnation = @incarnation AND confirmation.StreamPartition = @stream
+              AND confirmation.StreamOffset = @offset;
+            """, control);
+        command.Parameters.Add("@eventId", SqlDbType.UniqueIdentifier).Value = eventId;
+        command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = position.Incarnation;
+        command.Parameters.Add("@stream", SqlDbType.NVarChar, 128).Value = position.Partition;
+        command.Parameters.Add("@offset", SqlDbType.BigInt).Value = position.Offset;
+        if (await command.ExecuteScalarAsync() is not 1)
+            throw new InvalidOperationException("SQL did not retain the exact journal position and publication time.");
+        Console.WriteLine($"ACTUAL_JOURNAL_OFFSET_PERSISTED OFFSET={position.Offset} CONFLICT_REJECTED");
+    }
 
     private static async Task RequireConfirmationAsync(Task<Confirmation> receipt, TimeSpan timeout)
     {
