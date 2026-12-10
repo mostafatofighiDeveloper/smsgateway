@@ -20,3 +20,5 @@ AdmissionOutbox is applied on development SQL. Next wire TX01 application orches
 TX01 SQL core runs through messaging.Admit. Next wire authenticated input, canonical hashing, trusted pricing and ledger integration, with concurrent and ambiguous-commit tests before enabling acceptance.
 
 TX02 ordering risk recorded in TX02_ORDERING.md. Do not wire RabbitMQ Streams until publishing ID allocation and single-producer send order are coupled and fault-tested.
+
+The local TCP reset and same-ID replay test passes in `tests/Manual/Tx02ConnectionCut`. The open TX02 ownership test covers loss of the SQL session while the old publisher still has broker access.

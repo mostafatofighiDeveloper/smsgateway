@@ -1,71 +1,115 @@
-using System.Net.Http.Headers;
+using System.Buffers;
+using System.Net;
 using System.Text;
-using System.Text.Json;
 using RabbitMQ.Stream.Client;
-using RabbitMQ.Stream.Client.Reliable;
 
-var stream = Environment.GetEnvironmentVariable("TX02_STREAM") ?? throw new Exception("TX02_STREAM is required.");
-var user = Environment.GetEnvironmentVariable("TX02_RABBIT_USER") ?? throw new Exception("TX02_RABBIT_USER is required.");
-var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD") ?? throw new Exception("TX02_RABBIT_PASSWORD is required.");
-var managementUrl = Environment.GetEnvironmentVariable("TX02_MANAGEMENT_URL") ?? throw new Exception("TX02_MANAGEMENT_URL is required.");
-var producerName = "cut-" + Guid.NewGuid().ToString("N");
-var clientName = "tx02-cut-" + Guid.NewGuid().ToString("N");
-using var http = new HttpClient();
-http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(user + ":" + password)));
-async Task<int> CountAsync()
-{
-    using var body = JsonDocument.Parse(await http.GetStringAsync(managementUrl.TrimEnd('/') + "/api/queues/%2F/" + stream));
-    return body.RootElement.GetProperty("messages").GetInt32();
-}
-var before = await CountAsync();
-var system = await StreamSystem.Create(new StreamSystemConfig { UserName = user, Password = password });
+const ulong eventId = 1;
+const ulong markerId = 2;
+const string producerName = "tx02-cut";
+const string payload = "tx02-test-event";
+const string marker = "tx02-end-of-test";
+var endpoint = new IPEndPoint(IPAddress.Loopback, 5552);
+var stream = "smsgateway-tx02-cut-" + Guid.NewGuid().ToString("N");
+var user = Environment.GetEnvironmentVariable("TX02_RABBIT_USER")
+    ?? throw new InvalidOperationException("TX02_RABBIT_USER is required.");
+var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD")
+    ?? throw new InvalidOperationException("TX02_RABBIT_PASSWORD is required.");
+var timeout = TimeSpan.FromSeconds(15);
+var directConfig = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password };
+var direct = await StreamSystem.Create(directConfig);
 try
 {
-    var config = new DeduplicatingProducerConfig(system, stream, producerName)
-    {
-        ClientProvidedName = clientName,
-        ConfirmationHandler = r => { Console.WriteLine($"CALLBACK {r.Status} ID {r.PublishingId}"); return Task.CompletedTask; }
-    };
-    var producer = await DeduplicatingProducer.Create(config);
+    await direct.CreateStream(new StreamSpec(stream));
     try
     {
-        await producer.Send(1, new Message(Encoding.UTF8.GetBytes("tx02-real-cut")));
-        await Task.Delay(3000);
-        using var connections = JsonDocument.Parse(await http.GetStringAsync(managementUrl.TrimEnd('/') + "/api/stream/connections"));
-        string? target = null;
-        foreach (var item in connections.RootElement.EnumerateArray())
+        await using (var relay = new ConfirmationCutRelay(endpoint))
         {
-            if (item.GetProperty("client_properties").TryGetProperty("connection_name", out var name) && name.GetString() == clientName)
-                target = item.GetProperty("name").GetString();
+            var original = await StreamSystem.Create(directConfig with
+            {
+                Endpoints = [relay.Endpoint],
+                AddressResolver = new AddressResolver(relay.Endpoint)
+            });
+            try
+            {
+                var delivered = new TaskCompletionSource<Confirmation>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var producer = await original.CreateRawProducer(new RawProducerConfig(stream)
+                {
+                    Reference = producerName,
+                    ConfirmHandler = result => delivered.TrySetResult(result),
+                    ConnectionClosedHandler = _ =>
+                    {
+                        disconnected.TrySetResult();
+                        return Task.CompletedTask;
+                    }
+                });
+                try
+                {
+                    await producer.Send(eventId, Encode(payload));
+                    await relay.Cut.WaitAsync(timeout);
+                    await disconnected.Task.WaitAsync(timeout);
+                    if (delivered.Task.IsCompleted)
+                        throw new InvalidOperationException("The first producer received a result before disconnecting.");
+                    Console.WriteLine("BROKER_CONFIRM_INTERCEPTED_TCP_RESET_CLIENT_DISCONNECTED");
+                }
+                finally { await producer.Close(); }
+            }
+            finally { await original.Close(); }
         }
-        if (target is null) throw new Exception("Named TCP connection not found.");
-        using var response = await http.DeleteAsync(managementUrl.TrimEnd('/') + "/api/stream/connections/%2F/" + Uri.EscapeDataString(target));
-        Console.WriteLine($"CLOSE HTTP {(int)response.StatusCode}");
-        if (!response.IsSuccessStatusCode) throw new Exception("Connection close failed.");
-        await Task.Delay(1500);
+
+        var replay = new TaskCompletionSource<Confirmation>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var end = new TaskCompletionSource<Confirmation>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovery = await direct.CreateRawProducer(new RawProducerConfig(stream)
+        {
+            Reference = producerName,
+            ConfirmHandler = result =>
+            {
+                if (result.PublishingId == eventId) replay.TrySetResult(result);
+                if (result.PublishingId == markerId) end.TrySetResult(result);
+            }
+        });
+        try
+        {
+            if (await recovery.GetLastPublishingId() != eventId)
+                throw new InvalidOperationException("The broker did not retain the first publishing ID.");
+            await recovery.Send(eventId, Encode(payload));
+            await RequireConfirmationAsync(replay.Task);
+            await recovery.Send(markerId, Encode(marker));
+            await RequireConfirmationAsync(end.Task);
+        }
+        finally { await recovery.Close(); }
+
+        var seen = new List<string>();
+        var contents = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var consumer = await direct.CreateRawConsumer(new RawConsumerConfig(stream)
+        {
+            OffsetSpec = new OffsetTypeFirst(),
+            MessageHandler = (_, _, message) =>
+            {
+                var body = Encoding.UTF8.GetString(message.Data.Contents.ToArray());
+                seen.Add(body);
+                if (body == marker) contents.TrySetResult(seen.ToArray());
+                return Task.CompletedTask;
+            }
+        });
+        try
+        {
+            var messages = await contents.Task.WaitAsync(timeout);
+            if (!messages.SequenceEqual([payload, marker]))
+                throw new InvalidOperationException("Replay did not leave exactly one copy before the marker.");
+            Console.WriteLine("REPLAY_CONFIRMED_SINGLE_COPY_VERIFIED");
+        }
+        finally { await consumer.Close(); }
     }
-    finally { await producer.Close(); }
+    finally { await direct.DeleteStream(stream); }
 }
-finally { await system.Close(); }
-var afterCut = await CountAsync();
-Console.WriteLine($"COUNTS {before}/{afterCut}");
-var replaySystem = await StreamSystem.Create(new StreamSystemConfig { UserName = user, Password = password });
-try
+finally { await direct.Close(); }
+
+static Message Encode(string value) => new(Encoding.UTF8.GetBytes(value));
+
+async Task RequireConfirmationAsync(Task<Confirmation> task)
 {
-    var receipt = new TaskCompletionSource<MessagesConfirmation>(TaskCreationOptions.RunContinuationsAsynchronously);
-    var replay = await DeduplicatingProducer.Create(new DeduplicatingProducerConfig(replaySystem, stream, producerName)
-    {
-        ConfirmationHandler = r => { if (r.PublishingId == 1) receipt.TrySetResult(r); return Task.CompletedTask; }
-    });
-    try
-    {
-        await replay.Send(1, new Message(Encoding.UTF8.GetBytes("tx02-real-cut")));
-        var result = await receipt.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        Console.WriteLine($"REPLAY {result.Status}");
-    }
-    finally { await replay.Close(); }
+    var result = await task.WaitAsync(timeout);
+    if (result.Code != ResponseCode.Ok)
+        throw new InvalidOperationException($"Broker publication failed: {result.Code}.");
 }
-finally { await replaySystem.Close(); }
-var afterReplay = await CountAsync();
-Console.WriteLine($"COUNTS {before}/{afterCut}/{afterReplay}");
-if (afterReplay != before + 1) throw new Exception("Expected exactly one append.");
