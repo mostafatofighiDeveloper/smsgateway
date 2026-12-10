@@ -22,7 +22,7 @@ public sealed class RabbitMqPublisherHandoff(HttpClient management)
     /// The caller holds the transfer authority and pre-provisions exactly one successor, without permissions.
     /// Owner user names are permanent generation identifiers and must never be recreated after revocation.
     /// </summary>
-    public async Task FenceAndAuthorizeAsync(Guid scope, long currentGeneration, string virtualHost,
+    public async Task<string> FenceAndAuthorizeAsync(Guid scope, long currentGeneration, string virtualHost,
         string stream, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(virtualHost);
@@ -34,12 +34,7 @@ public sealed class RabbitMqPublisherHandoff(HttpClient management)
 
         await RequireUntaggedUserAsync(oldUser, cancellationToken);
         await RequireUntaggedUserAsync(newUser, cancellationToken);
-        var oldPermissions = await ReadAsync($"api/users/{oldUser}/permissions", cancellationToken);
-        if (oldPermissions.GetArrayLength() != 1
-            || oldPermissions[0].GetProperty("vhost").GetString() != virtualHost
-            || oldPermissions[0].GetProperty("configure").GetString() != Denied
-            || oldPermissions[0].GetProperty("read").GetString() != streamPattern
-            || oldPermissions[0].GetProperty("write").GetString() != streamPattern)
+        if (!await HasOnlyStreamPermissionAsync(oldUser, virtualHost, streamPattern, cancellationToken))
             throw new InvalidOperationException("The original account must be dedicated to this stream.");
 
         var newPermissions = await ReadAsync($"api/users/{newUser}/permissions", cancellationToken);
@@ -54,8 +49,7 @@ public sealed class RabbitMqPublisherHandoff(HttpClient management)
 
         using var delete = await management.DeleteAsync($"api/users/{oldUser}", token);
         delete.EnsureSuccessStatusCode();
-        using var revoked = await management.GetAsync($"api/users/{oldUser}", token);
-        if (revoked.StatusCode != HttpStatusCode.NotFound)
+        if (!await UserIsAbsentAsync(oldUser, token))
             throw new InvalidOperationException("RabbitMQ did not verify removal of the original account.");
 
         await WaitForConnectionsAsync(virtualHost, oldUser, expected: false, token);
@@ -65,6 +59,24 @@ public sealed class RabbitMqPublisherHandoff(HttpClient management)
         using var grant = await management.PutAsJsonAsync($"api/permissions/{Uri.EscapeDataString(virtualHost)}/{newUser}",
             new { configure = Denied, write = streamPattern, read = streamPattern }, token);
         grant.EnsureSuccessStatusCode();
+        return broker;
+    }
+
+    internal async Task<string?> VerifyCompletedTransferAsync(Guid scope, long priorGeneration, string virtualHost,
+        string stream, CancellationToken token)
+    {
+        var oldUser = OwnerUser(scope, priorGeneration);
+        var newUser = OwnerUser(scope, checked(priorGeneration + 1));
+        var node = await ReadSingleRunningNodeAsync(token);
+        if (!await UserIsAbsentAsync(oldUser, token) || await HasStreamConnectionAsync(virtualHost, oldUser, token))
+            return null;
+
+        await RequireUntaggedUserAsync(newUser, token);
+        if (!await HasOnlyStreamPermissionAsync(newUser, virtualHost, StreamPattern(stream), token))
+            return null;
+        if (await ReadSingleRunningNodeAsync(token) != node)
+            throw new InvalidOperationException("The RabbitMQ node changed during ownership reconciliation.");
+        return node;
     }
 
     public static string StreamPattern(string stream) => $"\\A{Regex.Escape(stream)}\\z";
@@ -89,11 +101,36 @@ public sealed class RabbitMqPublisherHandoff(HttpClient management)
     {
         do
         {
-            var connections = await ReadAsync($"api/stream/connections/{Uri.EscapeDataString(virtualHost)}", token);
-            if (connections.EnumerateArray().Any(connection => connection.GetProperty("user").GetString() == user) == expected)
+            if (await HasStreamConnectionAsync(virtualHost, user, token) == expected)
                 return;
             await Task.Delay(TimeSpan.FromMilliseconds(250), token);
         } while (true);
+    }
+
+    private async Task<bool> HasStreamConnectionAsync(string virtualHost, string user, CancellationToken token)
+    {
+        var connections = await ReadAsync($"api/stream/connections/{Uri.EscapeDataString(virtualHost)}", token);
+        return connections.EnumerateArray().Any(connection => connection.GetProperty("user").GetString() == user);
+    }
+
+    private async Task<bool> UserIsAbsentAsync(string user, CancellationToken token)
+    {
+        using var response = await management.GetAsync($"api/users/{user}", token);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return true;
+        response.EnsureSuccessStatusCode();
+        return false;
+    }
+
+    private async Task<bool> HasOnlyStreamPermissionAsync(string user, string virtualHost, string pattern,
+        CancellationToken token)
+    {
+        var permissions = await ReadAsync($"api/users/{user}/permissions", token);
+        return permissions.GetArrayLength() == 1
+            && permissions[0].GetProperty("vhost").GetString() == virtualHost
+            && permissions[0].GetProperty("configure").GetString() == Denied
+            && permissions[0].GetProperty("read").GetString() == pattern
+            && permissions[0].GetProperty("write").GetString() == pattern;
     }
 
     private async Task<JsonElement> ReadAsync(string path, CancellationToken token)

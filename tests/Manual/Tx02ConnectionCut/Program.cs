@@ -15,14 +15,22 @@ var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD")
     ?? throw new InvalidOperationException("TX02_RABBIT_PASSWORD is required.");
 var timeout = TimeSpan.FromSeconds(15);
 var directConfig = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password };
-if (args is ["--sql-ownership"] or ["--sql-ownership-fenced"])
+if (args is [var mode])
 {
-    await SqlOwnershipTest.RunAsync(directConfig, endpoint, timeout, fenced: args[0] == "--sql-ownership-fenced");
+    var scenario = mode switch
+    {
+        "--sql-ownership" => SqlOwnershipScenario.WithoutBrokerFence,
+        "--sql-ownership-fenced" => SqlOwnershipScenario.Fenced,
+        "--sql-ownership-interrupted" => SqlOwnershipScenario.Interrupted,
+        "--sql-ownership-reconcile" => SqlOwnershipScenario.Reconcile,
+        _ => throw new ArgumentException("Unknown TX02 scenario.")
+    };
+    await SqlOwnershipTest.RunAsync(directConfig, endpoint, timeout, scenario);
     return;
 }
 
 if (args.Length != 0)
-    throw new ArgumentException("Expected no arguments, --sql-ownership or --sql-ownership-fenced.");
+    throw new ArgumentException("Expected at most one TX02 scenario.");
 
 var direct = await StreamSystem.Create(directConfig);
 try

@@ -5,13 +5,22 @@ using Microsoft.Data.SqlClient;
 using RabbitMQ.Stream.Client;
 using SmsGateway.Infrastructure;
 
+internal enum SqlOwnershipScenario
+{
+    WithoutBrokerFence,
+    Fenced,
+    Interrupted,
+    Reconcile
+}
+
 internal static class SqlOwnershipTest
 {
     private const string LockUnavailable = "Producer is already owned by another session.";
     private const string Payload = "tx02-sql-ownership-test";
     private const string EndOfStreamMarker = "tx02-fenced-replay-end";
 
-    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout, bool fenced)
+    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
+        SqlOwnershipScenario scenario)
     {
         var connectionString = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -34,7 +43,9 @@ internal static class SqlOwnershipTest
         await using var control = new SqlConnection(connectionString);
         await control.OpenAsync();
         var direct = await StreamSystem.Create(config);
-        await using var fence = fenced ? new BrokerFenceFixture(config, endpoint, eventId, stream, timeout) : null;
+        await using var fence = scenario == SqlOwnershipScenario.WithoutBrokerFence
+            ? null
+            : new BrokerFenceFixture(config, endpoint, eventId, stream, timeout);
 
         try
         {
@@ -43,7 +54,10 @@ internal static class SqlOwnershipTest
             {
                 await SetupAsync(control, eventId, producerName, stream);
                 if (fence is not null)
+                {
+                    await fence.RegisterAuthorityAsync(control, producerName);
                     await fence.ProvisionAsync();
+                }
                 var originalOwner = await originalIds.AcquireProducerAsync(producerName, default);
                 var terminated = false;
                 try
@@ -83,7 +97,16 @@ internal static class SqlOwnershipTest
                             {
                                 // Keep the connection live while discarding its held confirm, so only the broker closes it.
                                 relay.DiscardConfirmation();
-                                await fence.TransferAsync(disconnected.Task);
+                                if (scenario == SqlOwnershipScenario.Interrupted)
+                                {
+                                    await fence.AssertInterruptedHandoffStaysPendingAsync(connectionString, producerName);
+                                    if (await sender.GetLastPublishingId().WaitAsync(timeout) != publishingId)
+                                        throw new InvalidOperationException("The interrupted transfer changed the old broker connection.");
+                                    await RequirePendingAsync(control, eventId);
+                                    return;
+                                }
+                                await fence.TransferAsync(disconnected.Task, connectionString, producerName,
+                                    reconcile: scenario == SqlOwnershipScenario.Reconcile);
                             }
 
                             var replayId = (ulong)await replacementIds.GetOrAllocateAsync(eventId, producerName, stream, default);
@@ -244,6 +267,8 @@ internal static class SqlOwnershipTest
     private static async Task CleanupAsync(SqlConnection control, Guid eventId, string producerName)
     {
         await using var command = new SqlCommand("""
+            DELETE integration.StreamPublisherHandoffs WHERE ProducerName = @producer;
+            DELETE integration.StreamPublisherAuthorities WHERE ProducerName = @producer;
             DELETE integration.StreamPublishingIds WHERE EventId = @eventId;
             DELETE integration.OutboxEvents WHERE EventId = @eventId;
             DELETE integration.StreamProducers WHERE ProducerName = @producer;

@@ -1,8 +1,10 @@
+using System.Data;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Data.SqlClient;
 using RabbitMQ.Stream.Client;
 using SmsGateway.Infrastructure;
 
@@ -50,7 +52,20 @@ internal sealed class BrokerFenceFixture : IAsyncDisposable
         permissions.EnsureSuccessStatusCode();
     }
 
-    public async Task TransferAsync(Task originalDisconnected)
+    public async Task RegisterAuthorityAsync(SqlConnection control, string producer)
+    {
+        await using var command = new SqlCommand("""
+            INSERT integration.StreamPublisherAuthorities (ProducerName, StreamName, VirtualHost, ScopeId, Generation)
+            VALUES (@producer, @stream, @vhost, @scope, 1);
+            """, control);
+        command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
+        command.Parameters.Add("@stream", SqlDbType.NVarChar, 128).Value = stream;
+        command.Parameters.Add("@vhost", SqlDbType.NVarChar, 128).Value = VirtualHost;
+        command.Parameters.Add("@scope", SqlDbType.UniqueIdentifier).Value = scope;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    public async Task TransferAsync(Task originalDisconnected, string connectionString, string producer, bool reconcile)
     {
         var handoff = new RabbitMqPublisherHandoff(management);
         try
@@ -65,10 +80,74 @@ internal sealed class BrokerFenceFixture : IAsyncDisposable
 
         await RequireConnectionRejectedAsync(ReplacementConfig, revoked: false);
         Console.WriteLine("REPLACEMENT_BROKER_ACCESS_BLOCKED_BEFORE_FENCING");
-        await handoff.FenceAndAuthorizeAsync(scope, 1, VirtualHost, stream, default);
+        var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
+        var coordinator = new StreamPublisherHandoffCoordinator(authorities, handoff);
+        var operation = Guid.NewGuid();
+        if (await authorities.ReadActiveGenerationAsync(producer, default) != 1)
+            throw new InvalidOperationException("Expected an active generation before the transfer.");
+
+        if (reconcile)
+        {
+            if ((await authorities.BeginAsync(producer, 1, operation, default)).State != PublisherHandoffState.Started)
+                throw new InvalidOperationException("Expected a newly recorded transfer.");
+            await handoff.FenceAndAuthorizeAsync(scope, 1, VirtualHost, stream, default);
+            // Simulate process loss after RabbitMQ changed access but before SQL recorded completion.
+            if (await authorities.ReadActiveGenerationAsync(producer, default) is not null
+                || await coordinator.TransferAsync(producer, 1, operation, default) != PublisherHandoffState.Pending)
+                throw new InvalidOperationException("The ambiguous operation advanced without reconciliation.");
+
+            var recovery = new StreamPublisherHandoffCoordinator(new SqlStreamPublisherAuthorityStore(connectionString), handoff);
+            if (await recovery.ReconcileAsync(producer, 1, operation, default) != PublisherHandoffState.Completed)
+                throw new InvalidOperationException("Verified RabbitMQ state did not recover the handoff.");
+            Console.WriteLine("BROKER_TRANSFER_RECONCILED_AFTER_MISSING_SQL_COMPLETION");
+        }
+        else if (await coordinator.TransferAsync(producer, 1, operation, default) != PublisherHandoffState.Completed)
+        {
+            throw new InvalidOperationException("The ownership transfer did not complete.");
+        }
+
         await originalDisconnected.WaitAsync(timeout);
         await RequireConnectionRejectedAsync(OriginalConfig, revoked: true);
         Console.WriteLine("ORIGINAL_BROKER_DISCONNECTED_AND_RECONNECT_REJECTED");
+
+        var reopened = new SqlStreamPublisherAuthorityStore(connectionString);
+        var restarted = new StreamPublisherHandoffCoordinator(reopened, handoff);
+        if (await reopened.ReadActiveGenerationAsync(producer, default) != 2
+            || await restarted.TransferAsync(producer, 1, operation, default) != PublisherHandoffState.Completed)
+            throw new InvalidOperationException("The verified generation or completed operation was not recovered.");
+        await RequireBeginRejectedAsync(reopened, producer, generation: 1, sqlError: 51052);
+        Console.WriteLine("GENERATION_2_PERSISTED_COMPLETED_REPLAY_ACCEPTED_STALE_OWNER_REJECTED");
+    }
+
+    public async Task AssertInterruptedHandoffStaysPendingAsync(string connectionString, string producer)
+    {
+        var operation = Guid.NewGuid();
+        var original = new SqlStreamPublisherAuthorityStore(connectionString);
+        var competing = new SqlStreamPublisherAuthorityStore(connectionString);
+        var results = await Task.WhenAll(original.BeginAsync(producer, 1, operation, default),
+            competing.BeginAsync(producer, 1, operation, default));
+        if (results.Count(result => result.State == PublisherHandoffState.Started) != 1
+            || results.Count(result => result.State == PublisherHandoffState.Pending) != 1)
+            throw new InvalidOperationException("Two callers did not converge on one durable handoff.");
+
+        // Simulate process loss after SQL commit but before the operator performs the broker action.
+        var reopened = new SqlStreamPublisherAuthorityStore(connectionString);
+        var restarted = new StreamPublisherHandoffCoordinator(reopened, new RabbitMqPublisherHandoff(management));
+        if (await reopened.ReadActiveGenerationAsync(producer, default) is not null
+            || await restarted.TransferAsync(producer, 1, operation, default) != PublisherHandoffState.Pending
+            || await restarted.ReconcileAsync(producer, 1, operation, default) != PublisherHandoffState.Pending)
+            throw new InvalidOperationException("The interrupted ownership transfer did not stay pending.");
+        await RequireBeginRejectedAsync(reopened, producer, generation: 1, sqlError: 51053);
+        await RequireConnectionRejectedAsync(ReplacementConfig, revoked: false);
+        Console.WriteLine("INTERRUPTED_HANDOFF_PENDING_NO_ACTIVE_GENERATION_NO_BROKER_GRANT");
+    }
+
+    private static async Task RequireBeginRejectedAsync(SqlStreamPublisherAuthorityStore store, string producer,
+        long generation, int sqlError)
+    {
+        try { await store.BeginAsync(producer, generation, Guid.NewGuid(), default); }
+        catch (SqlException error) when (error.Number == sqlError) { return; }
+        throw new InvalidOperationException($"Expected SQL rejection {sqlError} for a new handoff.");
     }
 
     private async Task RequireConnectionRejectedAsync(StreamSystemConfig config, bool revoked)
