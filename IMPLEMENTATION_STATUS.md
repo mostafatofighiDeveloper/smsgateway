@@ -23,3 +23,5 @@ Static legacy review started. Evidence and compatibility criteria are recorded i
 Legacy finance and staging SQL findings recorded in LEGACY_AUDIT.md. Production and test services were not started. Documentation check: git diff --cached --check.
 
 Legacy settlement/refund source review recorded. SQL-side settlement and refund triggers remain unverified. Documentation check: git diff --cached --check.
+
+Read-only SQL catalog inspection completed. Settlement and refund timing remain unverified. See LEGACY_AUDIT.md.
