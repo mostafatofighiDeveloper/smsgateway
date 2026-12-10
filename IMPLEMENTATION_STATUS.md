@@ -17,3 +17,5 @@ Persistence, distributed dedup, ownership enforcement and evidence-reviewed reso
 Executed database/001_CreateDevelopmentDatabase.sql on the user-supplied SQL instance using local ignored configuration. Result: SmsGatewayDB ONLINE. No tables, migrations or production data changed. Script creates the database only when absent. Full implementation tracking: IMPLEMENTATION_CHECKLIST.md.
 Next: logical schema and scoped persistence contracts before creating business tables.
 Verification after bootstrap: Release build passed with zero warnings/errors; 8 domain tests passed; architecture checks passed.
+
+Static legacy review started. Evidence and compatibility criteria are recorded in LEGACY_AUDIT.md. Full financial, SQL and provider validation remains open.
