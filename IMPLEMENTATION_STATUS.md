@@ -51,3 +51,5 @@ Outbox pump regression checks added. Unknown journal result leaves event pending
 Added outbox identity/schema/envelope validation before journal append. ADR_001_STREAM_PUBLICATION.md records the stable producer and publishing-ID protocol required for live RabbitMQ Streams deduplication. No broker messages were sent.
 
 StreamPublishingIds migration applied to SmsGatewayDB. AllocatePublishingId maps EventId to a single producer and monotonic publishing ID in an owned SQL transaction. Repeating the same event returns the same ID. Development SQL probe passed; dotnet test SmsGateway.slnx -c Release passed 10/10. Stream client integration remains pending.
+
+SqlPublishingIdStore now exposes the persisted EventId-to-producer/publishing-ID allocation to infrastructure code. It does not publish to RabbitMQ.
