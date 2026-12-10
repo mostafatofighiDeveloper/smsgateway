@@ -27,3 +27,5 @@ Legacy settlement/refund source review recorded. SQL-side settlement and refund 
 Read-only SQL catalog inspection completed. Settlement and refund timing remain unverified. See LEGACY_AUDIT.md.
 
 V5 core logical model and TX01–TX20 are documented. Documentation validation: git diff --cached --check. Schema and runtime unchanged.
+
+InitialTenantScope applied to development SmsGatewayDB. A second EF database update applied zero migrations. A rolled-back SQL probe passed valid inserts, duplicate customer code rejection, orphan rejection and migration history. Release build passed with zero warnings/errors, all 8 domain tests passed, and architecture verification passed. EF tooling 10.0.3 warned about runtime 10.0.15. Pkcs is pinned to 10.0.15 following restore audit. Remaining schemas and upgrade from legacy are pending.
