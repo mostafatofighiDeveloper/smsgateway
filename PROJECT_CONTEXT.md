@@ -12,3 +12,5 @@ Latest increment: SendAttempt domain transitions with 8 passing xUnit cases. Pri
 Development database SmsGatewayDB now exists and is ONLINE. No business tables yet. Follow IMPLEMENTATION_CHECKLIST.md as the persistent master checklist. Local connection credentials are never committed. Next: logical schema and transaction contracts.
 
 Legacy reference now available locally in sms-platform-master. See LEGACY_AUDIT.md. Earlier notes about unavailable source describe the original snapshot.
+
+Schema design baseline: DATABASE_DESIGN.md and TRANSACTION_CONTRACTS.md. Legacy is a compatibility reference. Next: map remaining relations and implement acceptance-side constraints in a development migration.

@@ -25,3 +25,5 @@ Legacy finance and staging SQL findings recorded in LEGACY_AUDIT.md. Production 
 Legacy settlement/refund source review recorded. SQL-side settlement and refund triggers remain unverified. Documentation check: git diff --cached --check.
 
 Read-only SQL catalog inspection completed. Settlement and refund timing remain unverified. See LEGACY_AUDIT.md.
+
+V5 core logical model and TX01–TX20 are documented. Documentation validation: git diff --cached --check. Schema and runtime unchanged.
