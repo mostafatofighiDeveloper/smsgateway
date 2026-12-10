@@ -30,7 +30,16 @@ await using (var setup = new SqlCommand("""
     await setup.ExecuteNonQueryAsync();
 }
 var ids = new SqlPublishingIdStore(cs);
-var publishingId = await ids.GetOrAllocateAsync(eventId, producerName, default);
+var publishingId = await ids.GetOrAllocateAsync(eventId, producerName, stream, default);
+try
+{
+    await ids.GetOrAllocateAsync(eventId, producerName, stream + "-wrong", default);
+    throw new Exception("Producer-to-stream mismatch was accepted.");
+}
+catch (SqlException error) when (error.Number == 51044)
+{
+    Console.WriteLine("MISMATCH_REJECTED");
+}
 using var http = new HttpClient();
 http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(user + ":" + password)));
 async Task<int> CountAsync()

@@ -11,7 +11,7 @@ public sealed class StreamPublicationProbe(SqlPublishingIdStore ids)
     {
         if (string.IsNullOrWhiteSpace(streamName) || string.IsNullOrWhiteSpace(envelope))
             throw new ArgumentException("Stream and envelope are required.");
-        var publishingId = await ids.GetOrAllocateAsync(eventId, producerName, cancellationToken);
+        var publishingId = await ids.GetOrAllocateAsync(eventId, producerName, streamName, cancellationToken);
         var system = await StreamSystem.Create(new StreamSystemConfig());
         try
         {
