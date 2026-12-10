@@ -9,16 +9,23 @@ internal sealed class ConfirmationCutRelay : IAsyncDisposable
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource stop = new();
     private readonly TaskCompletionSource cut = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource intercepted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource? release;
     private readonly Task running;
 
-    public ConfirmationCutRelay(IPEndPoint broker)
+    public ConfirmationCutRelay(IPEndPoint broker, bool pauseConfirmation = false)
     {
+        if (pauseConfirmation)
+            release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         listener.Start();
         running = RunAsync(broker);
     }
 
     public IPEndPoint Endpoint => (IPEndPoint)listener.LocalEndpoint;
     public Task Cut => cut.Task;
+    public Task ConfirmationIntercepted => intercepted.Task;
+
+    public void ReleaseConfirmation() => release?.TrySetResult();
 
     private async Task RunAsync(IPEndPoint broker)
     {
@@ -62,7 +69,8 @@ internal sealed class ConfirmationCutRelay : IAsyncDisposable
             catch (ObjectDisposedException) when (cut.Task.IsCompletedSuccessfully) { }
             catch (Exception error)
             {
-                cut.TrySetException(error);
+                var testSignal = release is null ? cut : intercepted;
+                testSignal.TrySetException(error);
                 throw;
             }
         }
@@ -83,10 +91,16 @@ internal sealed class ConfirmationCutRelay : IAsyncDisposable
             await source.ReadExactlyAsync(frame, token);
             if (BinaryPrimitives.ReadUInt16BigEndian(frame) == PublishConfirm)
             {
-                client.LingerState = new LingerOption(true, 0);
-                client.Close();
-                cut.TrySetResult();
-                return;
+                if (release is null)
+                {
+                    client.LingerState = new LingerOption(true, 0);
+                    client.Close();
+                    cut.TrySetResult();
+                    return;
+                }
+
+                intercepted.TrySetResult();
+                await release.Task.WaitAsync(token);
             }
 
             await target.WriteAsync(header, token);

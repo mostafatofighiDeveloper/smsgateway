@@ -16,6 +16,15 @@ var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD")
     ?? throw new InvalidOperationException("TX02_RABBIT_PASSWORD is required.");
 var timeout = TimeSpan.FromSeconds(15);
 var directConfig = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password };
+if (args is ["--sql-ownership"])
+{
+    await SqlOwnershipTest.RunAsync(directConfig, endpoint, timeout);
+    return;
+}
+
+if (args.Length != 0)
+    throw new ArgumentException("Expected no arguments or --sql-ownership.");
+
 var direct = await StreamSystem.Create(directConfig);
 try
 {

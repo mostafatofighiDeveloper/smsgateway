@@ -11,3 +11,11 @@
 فقط روی دیتابیس و broker توسعه اجرا شوند. `Tx02LostConfirmation` و `Tx02ProducerRace` به `TX02_STREAM`، `TX02_RABBIT_USER`، `TX02_RABBIT_PASSWORD` و `TX02_MANAGEMENT_URL` نیاز دارند. `Tx02LostConfirmation` و `Tx02AllocationRace` به `TX02_SQL_CONNECTION` هم نیاز دارند و نام جریان را از `TX02_STREAM` می‌خوانند. مقادیر را در Git ذخیره نکنید. برای خروجی و فایل موقت، `TEMP` و `TMP` را روی مسیر دلخواه در `D:` تنظیم کنید.
 
 از ریشهٔ مخزن، هر برنامه را با `dotnet run --project tests/Manual/<name>/<name>.csproj -c Release` اجرا کنید. نتیجهٔ آزمایش را با شمار پیام قبل/بعد و وضعیت Outbox تفسیر کنید؛ callback `Confirmed` به‌تنهایی اثبات نمی‌کند پیام با شناسهٔ پایین‌تر ثبت شده است.
+
+## قطع نشست SQL و جابه‌جایی مالک TX02
+
+`dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --sql-ownership`
+
+علاوه بر اطلاعات ورود RabbitMQ، متغیر `TX02_SQL_CONNECTION` را برای دیتابیس توسعهٔ `SmsGatewayDB` تنظیم کنید. یک Submission توسعه باید از قبل وجود داشته باشد. حساب اجرا باید نشست تست را در نماهای SQL ببیند و مجوز قطع همان نشست را داشته باشد. برنامه نشست را با نام یکتای اجرا و قفل ثبت‌شده در SQL پیدا می‌کند. رکوردهای مصنوعی و Stream اختصاصی در پایان پاک می‌شوند. [مستند مجوز KILL در SQL Server](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/kill-transact-sql#permissions)
+
+آزمون بررسی می‌کند که مالک دوم پیش از قطع رد شود، پس از قطع همان شناسه را بازپخش کند و رویداد در Outbox باقی بماند. مشاهدهٔ ادامهٔ ارتباط مالک قبلی با RabbitMQ به معنی رد شرط سلب دسترسی مالک قبلی است.

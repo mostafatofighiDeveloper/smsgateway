@@ -1,0 +1,222 @@
+using System.Data;
+using System.Net;
+using System.Text;
+using Microsoft.Data.SqlClient;
+using RabbitMQ.Stream.Client;
+using SmsGateway.Infrastructure;
+
+internal static class SqlOwnershipTest
+{
+    private const string LockUnavailable = "Producer is already owned by another session.";
+    private const string Payload = "tx02-sql-ownership-test";
+
+    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout)
+    {
+        var connectionString = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
+            ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
+        var database = new SqlConnectionStringBuilder(connectionString);
+        if (!string.Equals(database.InitialCatalog, "SmsGatewayDB", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The ownership test requires the development database SmsGatewayDB.");
+
+        var eventId = Guid.NewGuid();
+        var producerName = $"tx02-ownership-{eventId:N}";
+        var stream = $"smsgateway-{producerName}";
+        var ownerApp = $"{producerName}-original";
+        var ownerConnection = new SqlConnectionStringBuilder(connectionString)
+        {
+            ApplicationName = ownerApp,
+            Pooling = false,
+            ConnectRetryCount = 0
+        };
+        var originalIds = new SqlPublishingIdStore(ownerConnection.ConnectionString);
+        var replacementIds = new SqlPublishingIdStore(connectionString);
+        await using var control = new SqlConnection(connectionString);
+        await control.OpenAsync();
+        var direct = await StreamSystem.Create(config);
+
+        try
+        {
+            await direct.CreateStream(new StreamSpec(stream));
+            try
+            {
+                await SetupAsync(control, eventId, producerName, stream);
+                var originalOwner = await originalIds.AcquireProducerAsync(producerName, default);
+                var terminated = false;
+                try
+                {
+                    var publishingId = (ulong)await originalIds.GetOrAllocateAsync(eventId, producerName, stream, default);
+                    await using var relay = new ConfirmationCutRelay(endpoint, pauseConfirmation: true);
+                    var original = await StreamSystem.Create(config with
+                    {
+                        Endpoints = [relay.Endpoint],
+                        AddressResolver = new AddressResolver(relay.Endpoint)
+                    });
+                    try
+                    {
+                        var originalReceipt = NewReceipt();
+                        var sender = await original.CreateRawProducer(NewProducer(stream, producerName, publishingId, originalReceipt));
+                        try
+                        {
+                            await sender.Send(publishingId, EncodePayload());
+                            await relay.ConfirmationIntercepted.WaitAsync(timeout);
+                            await RequireSecondOwnerBlockedAsync(replacementIds, producerName);
+
+                            await TerminateOwnerAsync(control, ownerApp);
+                            terminated = true;
+                            await using var replacementOwner = await replacementIds.AcquireProducerAsync(producerName, default);
+                            Console.WriteLine("SQL_SESSION_TERMINATED_REPLACEMENT_LOCK_ACQUIRED");
+
+                            var replayId = (ulong)await replacementIds.GetOrAllocateAsync(eventId, producerName, stream, default);
+                            if (replayId != publishingId)
+                                throw new InvalidOperationException("The new owner received a different publishing ID.");
+
+                            var replacementReceipt = NewReceipt();
+                            var replacement = await direct.CreateRawProducer(NewProducer(stream, producerName, replayId, replacementReceipt));
+                            try
+                            {
+                                if (await replacement.GetLastPublishingId() != replayId)
+                                    throw new InvalidOperationException("The broker did not record the original publish.");
+                                await replacement.Send(replayId, EncodePayload());
+                                await RequireConfirmationAsync(replacementReceipt.Task, timeout);
+                                Console.WriteLine($"REPLACEMENT_REPLAY_CONFIRMED ID={replayId}");
+
+                                if (originalReceipt.Task.IsCompleted)
+                                    throw new InvalidOperationException("The original result arrived before the relay released it.");
+                                relay.ReleaseConfirmation();
+                                await RequireConfirmationAsync(originalReceipt.Task, timeout);
+                                if (await sender.GetLastPublishingId().WaitAsync(timeout) != publishingId)
+                                    throw new InvalidOperationException("The original broker connection could not read the publishing ID.");
+                                Console.WriteLine("ORIGINAL_OWNER_BROKER_CONNECTION_ALIVE_AFTER_SQL_HANDOFF");
+                            }
+                            finally { await replacement.Close(); }
+
+                            await RequirePendingAsync(control, eventId);
+                            Console.WriteLine("OUTBOX_STILL_PENDING");
+                        }
+                        finally
+                        {
+                            relay.ReleaseConfirmation();
+                            await sender.Close();
+                        }
+                    }
+                    finally { await original.Close(); }
+                }
+                finally
+                {
+                    try { await originalOwner.DisposeAsync(); }
+                    catch (SqlException error) when (terminated && (error.Number == 0 || error.Class >= 20))
+                    {
+                        Console.WriteLine("TERMINATED_OWNER_SQL_CONNECTION_CLOSED");
+                    }
+                }
+            }
+            finally
+            {
+                try { await CleanupAsync(control, eventId, producerName); }
+                finally { await direct.DeleteStream(stream); }
+            }
+        }
+        finally { await direct.Close(); }
+    }
+
+    private static async Task RequireSecondOwnerBlockedAsync(SqlPublishingIdStore ids, string producerName)
+    {
+        try
+        {
+            await using var unexpectedOwner = await ids.AcquireProducerAsync(producerName, default);
+        }
+        catch (InvalidOperationException error) when (error.Message == LockUnavailable)
+        {
+            Console.WriteLine("SECOND_OWNER_BLOCKED_BEFORE_SQL_CUT");
+            return;
+        }
+        throw new InvalidOperationException("The replacement acquired the lock before the original SQL session was cut.");
+    }
+
+    private static async Task TerminateOwnerAsync(SqlConnection control, string ownerApp)
+    {
+        // Only the single non-pooled session of this run, holding an application lock in this database, can be targeted.
+        await using var command = new SqlCommand("""
+            DECLARE @targets TABLE (SessionId smallint PRIMARY KEY);
+            INSERT @targets
+            SELECT s.session_id
+            FROM sys.dm_exec_sessions s
+            WHERE s.program_name = @ownerApp AND s.is_user_process = 1 AND s.session_id <> @@SPID
+              AND s.database_id = DB_ID()
+              AND EXISTS (
+                  SELECT 1 FROM sys.dm_tran_locks l
+                  WHERE l.request_session_id = s.session_id AND l.resource_type = 'APPLICATION'
+                    AND l.resource_database_id = DB_ID() AND l.request_status = 'GRANT'
+              );
+            IF (SELECT COUNT(*) FROM @targets) <> 1
+                THROW 51000, 'Expected exactly one test owner session', 1;
+            DECLARE @kill nvarchar(24) = (
+                SELECT N'KILL ' + CONVERT(nvarchar(6), SessionId) FROM @targets
+            );
+            EXEC sys.sp_executesql @kill;
+            """, control);
+        command.Parameters.Add("@ownerApp", SqlDbType.NVarChar, 128).Value = ownerApp;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task SetupAsync(SqlConnection control, Guid eventId, string producerName, string stream)
+    {
+        await using var command = new SqlCommand("""
+            INSERT integration.OutboxEvents(EventId, SubmissionId, EventType, SchemaVersion, Payload, CreatedAt, PublishedAt)
+            SELECT TOP (1) @eventId, Id, 'AdmissionRecorded', 1, 0x7B7D, SYSUTCDATETIME(), NULL
+            FROM messaging.Submissions ORDER BY Id;
+            IF @@ROWCOUNT <> 1 THROW 51000, 'A development submission is required', 1;
+            INSERT integration.StreamProducers(ProducerName, StreamName, NextPublishingId)
+            VALUES (@producer, @stream, 1);
+            """, control);
+        command.Parameters.Add("@eventId", SqlDbType.UniqueIdentifier).Value = eventId;
+        command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producerName;
+        command.Parameters.Add("@stream", SqlDbType.NVarChar, 128).Value = stream;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task RequirePendingAsync(SqlConnection control, Guid eventId)
+    {
+        await using var command = new SqlCommand("""
+            SELECT COUNT(*) FROM integration.OutboxEvents WHERE EventId = @eventId AND PublishedAt IS NULL;
+            """, control);
+        command.Parameters.Add("@eventId", SqlDbType.UniqueIdentifier).Value = eventId;
+        if (await command.ExecuteScalarAsync() is not 1)
+            throw new InvalidOperationException("The test Outbox event was expected to remain pending.");
+    }
+
+    private static async Task CleanupAsync(SqlConnection control, Guid eventId, string producerName)
+    {
+        await using var command = new SqlCommand("""
+            DELETE integration.StreamPublishingIds WHERE EventId = @eventId;
+            DELETE integration.OutboxEvents WHERE EventId = @eventId;
+            DELETE integration.StreamProducers WHERE ProducerName = @producer;
+            """, control);
+        command.Parameters.Add("@eventId", SqlDbType.UniqueIdentifier).Value = eventId;
+        command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producerName;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static TaskCompletionSource<Confirmation> NewReceipt() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static RawProducerConfig NewProducer(string stream, string name, ulong id,
+        TaskCompletionSource<Confirmation> receipt) => new(stream)
+    {
+        Reference = name,
+        ConfirmHandler = result =>
+        {
+            if (result.PublishingId == id)
+                receipt.TrySetResult(result);
+        }
+    };
+
+    private static Message EncodePayload() => new(Encoding.UTF8.GetBytes(Payload));
+
+    private static async Task RequireConfirmationAsync(Task<Confirmation> receipt, TimeSpan timeout)
+    {
+        var result = await receipt.WaitAsync(timeout);
+        if (result.Code != ResponseCode.Ok)
+            throw new InvalidOperationException($"Expected broker confirmation, received {result.Code}.");
+    }
+}
