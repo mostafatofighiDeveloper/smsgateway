@@ -52,6 +52,7 @@
 - [ ] runbook قطعی SQL/Redis/broker، خرابی میزبان و failback
 
 ## پذیرش نهایی
+- [x] اجرای ممیزی دروازهٔ پذیرش و ثبت نتیجهٔ رد در FINAL_READINESS_AUDIT.md
 - [ ] آزمون‌های یکپارچه، امنیت tenant و رقابت مالی
 - [ ] fault injection در مرز commit/ACK و قطع شبکه
 - [ ] benchmark مختلط، burst و soak؛ فقط داده اندازه‌گیری‌شده
