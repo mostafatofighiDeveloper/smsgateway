@@ -61,12 +61,43 @@ public sealed class SimulatedThreeHostJournalTests
         Assert.All(cluster.Hosts, host => Assert.Equal([first, second], host.Events));
     }
 
+    [Fact]
+    public async Task SqlConfirmationCutThenHostFailureAndPartitionRecoverWithoutDuplicate()
+    {
+        var eventId = Guid.NewGuid();
+        var store = new SimulatedOutbox(eventId) { SqlAvailable = false };
+        var cluster = new ThreeHostJournal();
+        var pump = new OutboxPump(store, new PublishOutboxEvent(store, cluster));
+
+        await Assert.ThrowsAsync<IOException>(() => pump.RunOnceAsync(1, default));
+        Assert.Equal([eventId], store.Pending);
+        Assert.Empty(store.Positions);
+        Assert.All(cluster.Hosts, host => Assert.Equal([eventId], host.Events));
+
+        cluster.StopHost(0);
+        cluster.PartitionFirstHost();
+        cluster.ConnectProducerToMinority();
+        store.SqlAvailable = true;
+        await Assert.ThrowsAsync<IOException>(() => pump.RunOnceAsync(1, default));
+        Assert.Equal([eventId], store.Pending);
+
+        cluster.ConnectProducerToMajority();
+        Assert.Equal(1, await pump.RunOnceAsync(1, default));
+        Assert.Equal(new JournalPosition(cluster.Incarnation, "simulated", 0), store.Positions[eventId]);
+        cluster.HealPartition();
+        cluster.RestartAndCatchUp(0);
+        Assert.All(cluster.Hosts, host => Assert.Equal([eventId], host.Events));
+        Assert.Empty(store.Pending);
+        Assert.Equal(1, store.ConfirmationCount);
+    }
+
     private sealed class SimulatedOutbox(params Guid[] ids) : IPendingOutbox, IPublicationStore
     {
         private readonly List<Guid> pending = [.. ids];
         public IReadOnlyList<Guid> Pending => pending;
         public Dictionary<Guid, JournalPosition> Positions { get; } = [];
         public int ConfirmationCount { get; private set; }
+        public bool SqlAvailable { get; set; } = true;
 
         public Task<IReadOnlyList<Guid>> ReadPendingIdsAsync(int limit, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<Guid>>(pending.Take(limit).ToArray());
@@ -77,6 +108,7 @@ public sealed class SimulatedThreeHostJournalTests
 
         public Task ConfirmAsync(Guid eventId, JournalPosition position, CancellationToken token)
         {
+            if (!SqlAvailable) throw new IOException("SQL confirmation is unavailable.");
             if (!pending.Remove(eventId) || !Positions.TryAdd(eventId, position))
                 throw new InvalidOperationException("An Outbox event was confirmed twice.");
             ConfirmationCount++;

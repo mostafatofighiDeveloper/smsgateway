@@ -48,6 +48,7 @@ if (args is [var mode])
         "--sql-ownership-interrupted" => SqlOwnershipScenario.Interrupted,
         "--sql-ownership-reconcile" => SqlOwnershipScenario.Reconcile,
         "--sql-operational-relay" => SqlOwnershipScenario.Relay,
+        "--sql-operational-relay-sql-cut" => SqlOwnershipScenario.RelaySqlCut,
         _ => throw new ArgumentException("Unknown TX02 scenario.")
     };
     await SqlOwnershipTest.RunAsync(directConfig, endpoint, timeout, scenario);

@@ -29,6 +29,8 @@
 
 فرمان `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --sql-operational-relay` اتصال پردازشگر به SQL و RabbitMQ توسعه را برای یک رویداد مصنوعی بررسی می‌کند. مایگریشن `PersistStreamIncarnation` را پیش از اجرا اعمال کنید. متغیرهای اتصال و شرایط محیط مانند آزمون انتقال مالکیت‌اند.
 
+حالت `--sql-operational-relay-sql-cut` پس از append واقعی RabbitMQ، فقط اتصال تأیید SQL کلاینت آزمایشی را قطع و بازیابی Outbox با پردازشگر میزبانی‌شده را بررسی می‌کند. این حالت سرویس SQL را متوقف نمی‌کند. نتیجه و محدودیت‌ها در [گزارش بازیابی محلی](../../TX02_LOCAL_SQL_RECOVERY_REPORT.md) ثبت شده‌اند.
+
 این آزمون میزبان را با مایگریشن `ScopeAndBudgetStreamRelay` نیز بررسی می‌کند. میزبان در حالت عادی غیرفعال است. برای توسعه، پس از ثبت تخصیص‌ها و بودجهٔ Stream اختصاصی، تنظیمات `Tx02__Enabled`، `Tx02__ProducerName`، `Tx02__Host`، `Tx02__User`، `Tx02__Password` و `Tx02__VirtualHost` را از محیط بدهید. `Tx02__Port` پیش‌فرض ۵۵۵۲ است. حساب باید با نسل فعال ثبت‌شده در SQL تطبیق داشته باشد.
 ## تخصیص اتمیک Outbox در TX01
 

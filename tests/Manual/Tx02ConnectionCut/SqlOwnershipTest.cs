@@ -16,7 +16,8 @@ internal enum SqlOwnershipScenario
     Fenced,
     Interrupted,
     Reconcile,
-    Relay
+    Relay,
+    RelaySqlCut
 }
 
 internal static class SqlOwnershipTest
@@ -65,10 +66,10 @@ internal static class SqlOwnershipTest
                     await fence.RegisterAuthorityAsync(control, producerName);
                     await fence.ProvisionAsync();
                 }
-                if (scenario == SqlOwnershipScenario.Relay)
+                if (scenario is SqlOwnershipScenario.Relay or SqlOwnershipScenario.RelaySqlCut)
                 {
                     await RunRelayAsync(connectionString, control, direct, fence!, eventId, producerName, stream,
-                        streamIncarnation, timeout);
+                        streamIncarnation, timeout, scenario == SqlOwnershipScenario.RelaySqlCut);
                     return;
                 }
                 var originalOwner = await originalIds.AcquireProducerAsync(producerName, default);
@@ -310,7 +311,8 @@ internal static class SqlOwnershipTest
     }
 
     private static async Task RunRelayAsync(string connectionString, SqlConnection control, StreamSystem direct,
-        BrokerFenceFixture fence, Guid eventId, string producer, string stream, Guid incarnation, TimeSpan timeout)
+        BrokerFenceFixture fence, Guid eventId, string producer, string stream, Guid incarnation, TimeSpan timeout,
+        bool simulateSqlCut)
     {
         var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
         var store = new SqlPublicationStore(connectionString);
@@ -344,10 +346,34 @@ internal static class SqlOwnershipTest
         provision.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
         await provision.ExecuteNonQueryAsync();
 
-        // Simulate process loss after append but before committing SQL publication evidence.
+        // The SQL-cut mode denies only this test client's confirmation connection after a real broker append.
         var pending = await store.ReadPendingAsync(eventId, default)
             ?? throw new InvalidOperationException("The synthetic event is not available to the relay.");
-        var first = await journal.AppendConfirmedAsync(pending, default);
+        JournalPosition first;
+        if (simulateSqlCut)
+        {
+            var unavailable = new SqlConnectionStringBuilder(connectionString)
+            {
+                DataSource = "127.0.0.1,1",
+                ConnectTimeout = 1,
+                ConnectRetryCount = 0,
+                Pooling = false
+            };
+            var cutStore = new SqlCutPublicationStore(store, new SqlPublicationStore(unavailable.ConnectionString));
+            var cutPump = new OutboxPump(new SingleEvent(eventId), new PublishOutboxEvent(cutStore, journal));
+            try
+            {
+                await cutPump.RunOnceAsync(1, default);
+                throw new InvalidOperationException("The SQL-cut relay unexpectedly committed confirmation.");
+            }
+            catch (SqlException) when (cutStore.ConfirmAttempted) { }
+            first = await new StreamEventPositionReader(direct).ResolveAsync(stream, incarnation, pending, 2, default);
+        }
+        else
+        {
+            // Simulate process loss after append but before committing SQL publication evidence.
+            first = await journal.AppendConfirmedAsync(pending, default);
+        }
         if (first != new JournalPosition(incarnation, stream, 1))
             throw new InvalidOperationException("The relay recovered the wrong journal location.");
         await RequirePendingAsync(control, eventId);
@@ -423,6 +449,8 @@ internal static class SqlOwnershipTest
             if (await usedBudget.ExecuteScalarAsync() is not 5)
                 throw new InvalidOperationException("The durable journal budget did not account for both attempts.");
             await VerifyPublicationEvidenceAsync(control, connectionString, eventId, first);
+            if (simulateSqlCut)
+                Console.WriteLine("SQL_CONFIRMATION_CONNECTION_CUT_OUTBOX_RECOVERED_NO_DUPLICATE");
             Console.WriteLine("HOSTED_RELAY_SCOPED_REPLAY_COMMITTED_CAPACITY_STOPPED_OTHER_OWNER_UNTOUCHED");
         }
         finally
@@ -443,6 +471,19 @@ internal static class SqlOwnershipTest
     {
         public Task<IReadOnlyList<Guid>> ReadPendingIdsAsync(int limit, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<Guid>>([eventId]);
+    }
+
+    private sealed class SqlCutPublicationStore(IPublicationStore readable, IPublicationStore unavailable)
+        : IPublicationStore
+    {
+        public bool ConfirmAttempted { get; private set; }
+        public Task<PublicationEvent?> ReadPendingAsync(Guid eventId, CancellationToken token) =>
+            readable.ReadPendingAsync(eventId, token);
+        public Task ConfirmAsync(Guid eventId, JournalPosition position, CancellationToken token)
+        {
+            ConfirmAttempted = true;
+            return unavailable.ConfirmAsync(eventId, position, token);
+        }
     }
 
     private static TaskCompletionSource<Confirmation> NewReceipt() =>

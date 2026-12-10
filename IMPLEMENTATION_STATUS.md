@@ -145,3 +145,7 @@ Read-only development SQL inspection found 194 synthetic Parts with an average 2
 ## TX02 in-memory three-host simulation
 
 Two application-level tests now drive the real OutboxPump and PublishOutboxEvent through an independent three-host, majority-gated in-memory journal. One injects a lost confirmation after quorum append followed by one host failure and idempotent replay. The other injects a minority network partition and a second host failure, preserving pending events until quorum returns. Both passed. This does not run RabbitMQ, SQL, disk or target load and does not qualify as deployment topology evidence; deployment replay allowance remains unselected.
+
+## TX02 local SQL confirmation connection recovery
+
+TX02_LOCAL_SQL_RECOVERY_REPORT.md records a third simulated test combining SQL confirmation failure, one host failure, a minority network partition and recovery without duplicate logical append. A new development-only manual mode cuts only the confirmation client's SQL connection after a real RabbitMQ append. The hosted relay then replayed the pending event and persisted offset 1 in SQL; conflicting evidence was rejected and both attempt slots remained reserved. The existing operational-relay regression and 12-event TCP-cut rotation load passed. The SQL service itself and the broker node remained up; independent-host and target-load evidence remain open.
