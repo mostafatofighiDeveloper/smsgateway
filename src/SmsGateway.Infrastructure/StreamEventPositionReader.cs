@@ -8,18 +8,31 @@ namespace SmsGateway.Infrastructure;
 
 public sealed class StreamEventPositionReader(StreamSystem system)
 {
-    public async Task<JournalPosition> ResolveAsync(string stream, Guid expectedIncarnation, PublicationEvent publication,
+    public Task<JournalPosition> ResolveAsync(string stream, Guid expectedIncarnation, PublicationEvent publication,
         long lastOffset, CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(stream);
-        ArgumentOutOfRangeException.ThrowIfEqual(expectedIncarnation, Guid.Empty);
-        ArgumentOutOfRangeException.ThrowIfEqual(publication.EventId, Guid.Empty);
         ArgumentOutOfRangeException.ThrowIfLessThan(lastOffset, 1);
         if (lastOffset >= 10_000)
             throw new ArgumentOutOfRangeException(nameof(lastOffset), "The lookup window is limited to 10,000 offsets.");
+        return ScanAsync(stream, expectedIncarnation, publication, lastOffset, null, cancellationToken);
+    }
 
+    public Task<JournalPosition> ResolveThroughBarrierAsync(string stream, Guid expectedIncarnation,
+        PublicationEvent publication, Guid barrier, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfEqual(barrier, Guid.Empty);
+        return ScanAsync(stream, expectedIncarnation, publication, null, barrier, token);
+    }
+
+    public async Task VerifyIncarnationAsync(string stream, Guid expectedIncarnation, CancellationToken token)
+        => await ScanAsync(stream, expectedIncarnation, null, null, null, token);
+
+    private async Task<JournalPosition> ScanAsync(string stream, Guid expectedIncarnation, PublicationEvent? publication,
+        long? lastOffset, Guid? barrier, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stream);
         var marker = EncodeIncarnationMarker(expectedIncarnation);
-        var target = Encoding.UTF8.GetBytes(publication.Envelope);
+        var target = publication is null ? [] : Encoding.UTF8.GetBytes(publication.Envelope);
         var result = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         ulong next = 0;
         long? match = null;
@@ -36,21 +49,34 @@ public sealed class StreamEventPositionReader(StreamSystem system)
                 {
                     if (context.Offset != next)
                         throw new InvalidDataException("A journal offset in the requested window is missing.");
+                    if (next >= 10_000)
+                        throw new InvalidDataException("The lookup exceeded the 10,000 offset limit.");
 
                     var bytes = message.Data.Contents;
                     if (next == 0)
                     {
                         if (!bytes.ToArray().AsSpan().SequenceEqual(marker))
                             throw new InvalidDataException("The journal stream incarnation does not match.");
+                        if (publication is null)
+                            result.TrySetResult(0);
                         next++;
                         return Task.CompletedTask;
                     }
                     using var envelope = JsonDocument.Parse(bytes);
+                    if (envelope.RootElement.TryGetProperty("tx02LookupBarrier", out var barrierProperty)
+                        && barrierProperty.ValueKind == JsonValueKind.String
+                        && barrierProperty.TryGetGuid(out var barrierId))
+                    {
+                        if (barrierId == barrier || context.Offset == (ulong?)lastOffset)
+                            Complete();
+                        next++;
+                        return Task.CompletedTask;
+                    }
                     if (!envelope.RootElement.TryGetProperty("eventId", out var id)
                         || id.ValueKind != JsonValueKind.String || !id.TryGetGuid(out var eventId))
                         throw new InvalidDataException("A journal event has no valid event ID.");
 
-                    if (eventId == publication.EventId)
+                    if (eventId == publication!.EventId)
                     {
                         if (!bytes.ToArray().AsSpan().SequenceEqual(target))
                             throw new InvalidDataException("The journal contains conflicting content for this event.");
@@ -59,13 +85,8 @@ public sealed class StreamEventPositionReader(StreamSystem system)
                         match = checked((long)context.Offset);
                     }
 
-                    if (context.Offset == (ulong)lastOffset)
-                    {
-                        if (match is long offset)
-                            result.TrySetResult(offset);
-                        else
-                            result.TrySetException(new InvalidDataException("The event is absent from the requested window."));
-                    }
+                    if (context.Offset == (ulong?)lastOffset)
+                        Complete();
                     next++;
                 }
                 catch (Exception error) when (error is JsonException or InvalidDataException or InvalidOperationException)
@@ -87,6 +108,14 @@ public sealed class StreamEventPositionReader(StreamSystem system)
             return new JournalPosition(expectedIncarnation, stream, offset);
         }
         finally { await consumer.Close(); }
+
+        void Complete()
+        {
+            if (match is long offset)
+                result.TrySetResult(offset);
+            else
+                result.TrySetException(new InvalidDataException("The event is absent from the requested window."));
+        }
     }
 
     public static byte[] EncodeIncarnationMarker(Guid incarnation)
@@ -94,4 +123,7 @@ public sealed class StreamEventPositionReader(StreamSystem system)
         ArgumentOutOfRangeException.ThrowIfEqual(incarnation, Guid.Empty);
         return JsonSerializer.SerializeToUtf8Bytes(new { tx02StreamIncarnation = incarnation });
     }
+
+    public static byte[] EncodeLookupBarrier(Guid barrier) =>
+        JsonSerializer.SerializeToUtf8Bytes(new { tx02LookupBarrier = barrier });
 }

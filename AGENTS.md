@@ -10,3 +10,25 @@
 
 - Write detailed commit titles and bodies in Persian. Push after every commit and report failures.
 - GitHub origin is the shared source for home and work. Keep progress reports concise.
+
+## Mandatory Next-Step Suggestion
+
+At the end of every final response:
+
+1. Review the current project status.
+2. Identify the most important unfinished task.
+3. Recommend the best next action.
+4. Generate a complete, concise, ready-to-send prompt for executing that action.
+5. Present the prompt in a separate code block under the heading "پرامپت پیشنهادی مرحله بعد".
+6. Never recommend repeating a completed task.
+7. Respect MASTER_PROMPT.md and the approved project architecture.
+8. If blocked, suggest the exact action required to resolve the blocker.
+9. If all tasks are complete, explicitly report completion.
+
+This behavior is mandatory for every final response, regardless of the selected model or reasoning effort.
+
+Keep suggestions concise and actionable.
+
+Do not interrupt autonomous execution merely to provide a suggestion.
+
+Apply this instruction immediately and preserve it across future sessions.

@@ -11,9 +11,44 @@ public enum PublisherHandoffState
 }
 
 public sealed record PublisherHandoff(Guid ScopeId, string VirtualHost, string Stream, PublisherHandoffState State);
+public sealed record ActiveStreamPublisher(Guid ScopeId, string VirtualHost, string Stream, Guid Incarnation, long Generation);
 
 public sealed class SqlStreamPublisherAuthorityStore(string connectionString)
 {
+    public async Task<ActiveStreamPublisher?> ReadActiveStreamAsync(string producerName, CancellationToken token)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new SqlCommand("""
+            SELECT authority.ScopeId, authority.VirtualHost, authority.StreamName, stream.Incarnation, authority.Generation
+            FROM integration.StreamPublisherAuthorities AS authority WITH (HOLDLOCK)
+            JOIN integration.StreamIncarnations AS stream WITH (HOLDLOCK) ON stream.ProducerName = authority.ProducerName
+            WHERE authority.ProducerName = @ProducerName
+              AND NOT EXISTS (
+                  SELECT 1 FROM integration.StreamPublisherHandoffs AS handoff WITH (HOLDLOCK)
+                  WHERE handoff.ProducerName = authority.ProducerName AND handoff.CompletedAt IS NULL
+              );
+            """, connection);
+        AddProducer(command, producerName);
+        await using var row = await command.ExecuteReaderAsync(token);
+        return await row.ReadAsync(token)
+            ? new ActiveStreamPublisher(row.GetGuid(0), row.GetString(1), row.GetString(2), row.GetGuid(3), row.GetInt64(4))
+            : null;
+    }
+
+    public async Task RegisterIncarnationAsync(string producerName, Guid incarnation, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfEqual(incarnation, Guid.Empty);
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new SqlCommand("""
+            INSERT integration.StreamIncarnations (ProducerName, Incarnation)
+            VALUES (@ProducerName, @Incarnation);
+            """, connection);
+        AddProducer(command, producerName);
+        command.Parameters.Add("@Incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+        await command.ExecuteNonQueryAsync(token);
+    }
     public async Task<long?> ReadActiveGenerationAsync(string producerName, CancellationToken cancellationToken)
     {
         await using var connection = new SqlConnection(connectionString);

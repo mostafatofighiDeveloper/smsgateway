@@ -26,3 +26,5 @@
 
 حالت‌های `--sql-ownership-fenced` و `--sql-ownership-reconcile`، offset واقعی رویداد را پیش و پس از بازپخش می‌خوانند و روی رویداد مصنوعی در SQL ثبت می‌کنند. همان موقعیت دوباره پذیرفته می‌شود و offset متفاوت رد می‌شود. در پایان مدرک انتشار و رویداد آزمایشی پاک می‌شوند.
 جست‌وجوی موقعیت رویداد میان پیام‌های دو تولیدکننده روی یک Stream توسعه با `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --shared-stream-offset` اجرا می‌شود. آزمون بازپخش و نیز رد رویداد غایب، متعارض یا تکراری را بررسی می‌کند.
+
+فرمان `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --sql-operational-relay` اتصال پردازشگر به SQL و RabbitMQ توسعه را برای یک رویداد مصنوعی بررسی می‌کند. مایگریشن `PersistStreamIncarnation` را پیش از اجرا اعمال کنید. متغیرهای اتصال و شرایط محیط مانند آزمون انتقال مالکیت‌اند.

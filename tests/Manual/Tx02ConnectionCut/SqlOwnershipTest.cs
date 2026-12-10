@@ -11,7 +11,8 @@ internal enum SqlOwnershipScenario
     WithoutBrokerFence,
     Fenced,
     Interrupted,
-    Reconcile
+    Reconcile,
+    Relay
 }
 
 internal static class SqlOwnershipTest
@@ -59,6 +60,12 @@ internal static class SqlOwnershipTest
                 {
                     await fence.RegisterAuthorityAsync(control, producerName);
                     await fence.ProvisionAsync();
+                }
+                if (scenario == SqlOwnershipScenario.Relay)
+                {
+                    await RunRelayAsync(connectionString, control, direct, fence!, eventId, producerName, stream,
+                        streamIncarnation, timeout);
+                    return;
                 }
                 var originalOwner = await originalIds.AcquireProducerAsync(producerName, default);
                 var terminated = false;
@@ -256,7 +263,9 @@ internal static class SqlOwnershipTest
         await using var command = new SqlCommand("""
             INSERT integration.OutboxEvents(EventId, SubmissionId, EventType, SchemaVersion, Payload, CreatedAt, PublishedAt)
             SELECT TOP (1) @eventId, Id, 'AdmissionRecorded', 1, 0x7B7D, SYSUTCDATETIME(), NULL
-            FROM messaging.Submissions ORDER BY Id;
+            FROM messaging.Submissions s
+            WHERE EXISTS (SELECT 1 FROM messaging.AdmissionReservations r WHERE r.SubmissionId = s.Id)
+            ORDER BY Id;
             IF @@ROWCOUNT <> 1 THROW 51000, 'A development submission is required', 1;
             INSERT integration.StreamProducers(ProducerName, StreamName, NextPublishingId)
             VALUES (@producer, @stream, 1);
@@ -281,6 +290,7 @@ internal static class SqlOwnershipTest
     {
         await using var command = new SqlCommand("""
             DELETE integration.StreamPublisherHandoffs WHERE ProducerName = @producer;
+            DELETE integration.StreamIncarnations WHERE ProducerName = @producer;
             DELETE integration.StreamPublisherAuthorities WHERE ProducerName = @producer;
             DELETE integration.StreamPublishingIds WHERE EventId = @eventId;
             DELETE integration.PublicationConfirmations WHERE EventId = @eventId;
@@ -290,6 +300,51 @@ internal static class SqlOwnershipTest
         command.Parameters.Add("@eventId", SqlDbType.UniqueIdentifier).Value = eventId;
         command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producerName;
         await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task RunRelayAsync(string connectionString, SqlConnection control, StreamSystem direct,
+        BrokerFenceFixture fence, Guid eventId, string producer, string stream, Guid incarnation, TimeSpan timeout)
+    {
+        var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
+        var store = new SqlPublicationStore(connectionString);
+        var ids = new SqlPublishingIdStore(connectionString);
+        var journal = new RabbitConfirmedJournal(producer, fence.OriginalConfig, ids, authorities);
+        var pump = new OutboxPump(new SingleEvent(eventId), new PublishOutboxEvent(store, journal));
+        try
+        {
+            await pump.RunOnceAsync(1, default);
+            throw new InvalidOperationException("The relay accepted an unregistered stream.");
+        }
+        catch (InvalidOperationException error) when (error.Message == "The publisher has no active, registered stream incarnation.") { }
+        await RequirePendingAsync(control, eventId);
+
+        var confirmation = NewReceipt();
+        var setup = await direct.CreateRawProducer(NewProducer(stream, "setup", 1, confirmation));
+        try
+        {
+            await setup.Send(1, new Message(StreamEventPositionReader.EncodeIncarnationMarker(incarnation)));
+            await RequireConfirmationAsync(confirmation.Task, timeout);
+        }
+        finally { await setup.Close(); }
+        await authorities.RegisterIncarnationAsync(producer, incarnation, default);
+
+        // Simulate process loss after append but before committing SQL publication evidence.
+        var pending = await store.ReadPendingAsync(eventId, default)
+            ?? throw new InvalidOperationException("The synthetic event is not available to the relay.");
+        var first = await journal.AppendConfirmedAsync(pending, default);
+        if (first != new JournalPosition(incarnation, stream, 1))
+            throw new InvalidOperationException("The relay recovered the wrong journal location.");
+        await RequirePendingAsync(control, eventId);
+        if (await pump.RunOnceAsync(1, default) != 1 || await pump.RunOnceAsync(1, default) != 0)
+            throw new InvalidOperationException("The relay did not commit exactly one SQL publication.");
+        await VerifyPublicationEvidenceAsync(control, connectionString, eventId, first);
+        Console.WriteLine("RELAY_REPLAY_COMMITTED_USING_PERSISTED_INCARNATION_AND_CONFIRMED_BARRIER");
+    }
+
+    private sealed class SingleEvent(Guid eventId) : IPendingOutbox
+    {
+        public Task<IReadOnlyList<Guid>> ReadPendingIdsAsync(int limit, CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<Guid>>([eventId]);
     }
 
     private static TaskCompletionSource<Confirmation> NewReceipt() =>

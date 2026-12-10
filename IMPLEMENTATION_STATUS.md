@@ -103,3 +103,7 @@ The `--sql-ownership-fenced` and `--sql-ownership-reconcile` development runs re
 The --shared-stream-offset development scenario published interleaved events from two producers, then replayed the target ID. The reader returned offset 1 and rejected absent, conflicting, and physically duplicated events. Release build and all 12 solution tests passed. A trusted range and stream incarnation are still required for operational wiring.
 
 The shared-stream reader now verifies an incarnation marker at offset 0 and returns a typed journal position. The development test recreated the stream with the same name and reinserted the same event at offset 2. Lookup with the original incarnation was rejected and lookup with the replacement incarnation returned offset 2. The operational relay still needs persisted provisioning evidence and a trusted upper bound.
+
+## TX02 persisted stream incarnation and relay rehearsal
+
+Applied migration 20261210181440_PersistStreamIncarnation on SmsGatewayDB and verified that a second update applied nothing. The --sql-operational-relay scenario rejected an unregistered journal, then used the registered incarnation and a confirmed broker barrier to recover offset 1 after a simulated stop before SQL confirmation. OutboxPump committed the exact position once. The shared-stream regression passed, the Release build had zero warnings, and all 12 solution tests passed. No background host is enabled. Scoped Outbox selection, stream capacity controls and deployment topology verification remain open.
