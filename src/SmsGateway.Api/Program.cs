@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using SmsGateway.Api;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddTx02Relay(builder.Configuration);
 var app = builder.Build();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));
 app.MapGet("/health/ready", () => Results.Problem(

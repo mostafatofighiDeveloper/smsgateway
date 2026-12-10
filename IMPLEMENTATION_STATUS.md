@@ -107,3 +107,7 @@ The shared-stream reader now verifies an incarnation marker at offset 0 and retu
 ## TX02 persisted stream incarnation and relay rehearsal
 
 Applied migration 20261210181440_PersistStreamIncarnation on SmsGatewayDB and verified that a second update applied nothing. The --sql-operational-relay scenario rejected an unregistered journal, then used the registered incarnation and a confirmed broker barrier to recover offset 1 after a simulated stop before SQL confirmation. OutboxPump committed the exact position once. The shared-stream regression passed, the Release build had zero warnings, and all 12 solution tests passed. No background host is enabled. Scoped Outbox selection, stream capacity controls and deployment topology verification remain open.
+
+## Scoped and capacity-limited TX02 host
+
+Applied ScopeAndBudgetStreamRelay to development SQL; a second application made no changes. The --sql-operational-relay scenario verified default-off registration, selection of assigned IDs with replay first, a hosted retry that retained its original position, and a capacity stop with no publishing ID for either the next event or the other owner. Two attempts permanently reserved four slots in addition to the head marker. Release build succeeded with zero warnings and all 12 solution tests passed. Automatic TX01 assignment, stream rotation and deployment-topology tests remain open.

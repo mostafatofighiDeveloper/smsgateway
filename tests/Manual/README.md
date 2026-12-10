@@ -28,3 +28,5 @@
 جست‌وجوی موقعیت رویداد میان پیام‌های دو تولیدکننده روی یک Stream توسعه با `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --shared-stream-offset` اجرا می‌شود. آزمون بازپخش و نیز رد رویداد غایب، متعارض یا تکراری را بررسی می‌کند.
 
 فرمان `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --sql-operational-relay` اتصال پردازشگر به SQL و RabbitMQ توسعه را برای یک رویداد مصنوعی بررسی می‌کند. مایگریشن `PersistStreamIncarnation` را پیش از اجرا اعمال کنید. متغیرهای اتصال و شرایط محیط مانند آزمون انتقال مالکیت‌اند.
+
+این آزمون میزبان را با مایگریشن `ScopeAndBudgetStreamRelay` نیز بررسی می‌کند. میزبان در حالت عادی غیرفعال است. برای توسعه، پس از ثبت تخصیص‌ها و بودجهٔ Stream اختصاصی، تنظیمات `Tx02__Enabled`، `Tx02__ProducerName`، `Tx02__Host`، `Tx02__User`، `Tx02__Password` و `Tx02__VirtualHost` را از محیط بدهید. `Tx02__Port` پیش‌فرض ۵۵۵۲ است. حساب باید با نسل فعال ثبت‌شده در SQL تطبیق داشته باشد.

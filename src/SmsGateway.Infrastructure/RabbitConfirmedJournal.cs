@@ -6,7 +6,7 @@ namespace SmsGateway.Infrastructure;
 
 // Bound to one provisioned publisher and one generation credential. The host chooses whether to run the relay.
 public sealed class RabbitConfirmedJournal(string producerName, StreamSystemConfig broker,
-    SqlPublishingIdStore publishingIds, SqlStreamPublisherAuthorityStore authorities) : IConfirmedJournal
+    SqlPublishingIdStore publishingIds, SqlStreamPublisherAuthorityStore authorities, SqlStreamRelayBudget budget) : IConfirmedJournal
 {
     public async Task<JournalPosition> AppendConfirmedAsync(PublicationEvent publication, CancellationToken cancellationToken)
     {
@@ -22,6 +22,7 @@ public sealed class RabbitConfirmedJournal(string producerName, StreamSystemConf
         {
             var reader = new StreamEventPositionReader(system);
             await reader.VerifyIncarnationAsync(authority.Stream, authority.Incarnation, cancellationToken);
+            await budget.ReserveAttemptAsync(producerName, authority, publication.EventId, cancellationToken);
             var id = await publishingIds.GetOrAllocateAsync(publication.EventId, producerName,
                 authority.Stream, cancellationToken);
             await SendConfirmedAsync(system, authority.Stream, producerName, (ulong)id,

@@ -5,5 +5,6 @@
   <ItemGroup>
     <PackageReference Include="RabbitMQ.Stream.Client" />
     <ProjectReference Include="../../../src/SmsGateway.Infrastructure/SmsGateway.Infrastructure.csproj" />
+    <ProjectReference Include="../../../src/SmsGateway.Api/SmsGateway.Api.csproj" />
   </ItemGroup>
 </Project>

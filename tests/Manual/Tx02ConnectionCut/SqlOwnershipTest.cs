@@ -2,7 +2,11 @@ using System.Data;
 using System.Net;
 using System.Text;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using RabbitMQ.Stream.Client;
+using SmsGateway.Api;
 using SmsGateway.Application;
 using SmsGateway.Infrastructure;
 
@@ -289,6 +293,9 @@ internal static class SqlOwnershipTest
     private static async Task CleanupAsync(SqlConnection control, Guid eventId, string producerName)
     {
         await using var command = new SqlCommand("""
+            DELETE b FROM integration.StreamRelayBudgets b
+                JOIN integration.StreamIncarnations i ON i.Incarnation = b.Incarnation WHERE i.ProducerName = @producer;
+            DELETE integration.StreamRelayAssignments WHERE ProducerName = @producer;
             DELETE integration.StreamPublisherHandoffs WHERE ProducerName = @producer;
             DELETE integration.StreamIncarnations WHERE ProducerName = @producer;
             DELETE integration.StreamPublisherAuthorities WHERE ProducerName = @producer;
@@ -308,7 +315,8 @@ internal static class SqlOwnershipTest
         var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
         var store = new SqlPublicationStore(connectionString);
         var ids = new SqlPublishingIdStore(connectionString);
-        var journal = new RabbitConfirmedJournal(producer, fence.OriginalConfig, ids, authorities);
+        var journal = new RabbitConfirmedJournal(producer, fence.OriginalConfig, ids, authorities,
+            new SqlStreamRelayBudget(connectionString));
         var pump = new OutboxPump(new SingleEvent(eventId), new PublishOutboxEvent(store, journal));
         try
         {
@@ -327,6 +335,14 @@ internal static class SqlOwnershipTest
         }
         finally { await setup.Close(); }
         await authorities.RegisterIncarnationAsync(producer, incarnation, default);
+        await using var provision = new SqlCommand("""
+            INSERT integration.StreamRelayAssignments VALUES (@event, @producer);
+            INSERT integration.StreamRelayBudgets (Incarnation, Capacity) VALUES (@incarnation, 5);
+            """, control);
+        provision.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = eventId;
+        provision.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
+        provision.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+        await provision.ExecuteNonQueryAsync();
 
         // Simulate process loss after append but before committing SQL publication evidence.
         var pending = await store.ReadPendingAsync(eventId, default)
@@ -335,10 +351,92 @@ internal static class SqlOwnershipTest
         if (first != new JournalPosition(incarnation, stream, 1))
             throw new InvalidOperationException("The relay recovered the wrong journal location.");
         await RequirePendingAsync(control, eventId);
-        if (await pump.RunOnceAsync(1, default) != 1 || await pump.RunOnceAsync(1, default) != 0)
-            throw new InvalidOperationException("The relay did not commit exactly one SQL publication.");
-        await VerifyPublicationEvidenceAsync(control, connectionString, eventId, first);
-        Console.WriteLine("RELAY_REPLAY_COMMITTED_USING_PERSISTED_INCARNATION_AND_CONFIRMED_BARRIER");
+        var next = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var otherScope = Guid.NewGuid();
+        await using var scope = new SqlCommand { Connection = control };
+        scope.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = eventId;
+        scope.Parameters.Add("@next", SqlDbType.UniqueIdentifier).Value = next;
+        scope.Parameters.Add("@other", SqlDbType.UniqueIdentifier).Value = other;
+        scope.Parameters.Add("@scope", SqlDbType.UniqueIdentifier).Value = otherScope;
+        scope.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
+        scope.Parameters.Add("@foreign", SqlDbType.NVarChar, 128).Value = producer + "-other";
+        scope.Parameters.Add("@foreignStream", SqlDbType.NVarChar, 128).Value = stream + "-other";
+        try
+        {
+            scope.CommandText = """
+                INSERT integration.StreamProducers VALUES (@foreign, @foreignStream, 1);
+                INSERT integration.StreamPublisherAuthorities (ProducerName, StreamName, VirtualHost, ScopeId, Generation)
+                    VALUES (@foreign, @foreignStream, '/', @scope, 1);
+                INSERT integration.OutboxEvents(EventId, SubmissionId, EventType, SchemaVersion, Payload, CreatedAt, PublishedAt)
+                    SELECT v.Id, SubmissionId, EventType, SchemaVersion, Payload, SYSUTCDATETIME(), NULL
+                    FROM integration.OutboxEvents CROSS JOIN (VALUES (@next),(@other)) v(Id) WHERE EventId = @event;
+                INSERT integration.StreamRelayAssignments VALUES (@next, @producer), (@other, @foreign);
+                """;
+            await scope.ExecuteNonQueryAsync();
+            var selected = await new SqlPendingOutbox(connectionString, producer).ReadPendingIdsAsync(10, default);
+            if (!selected.SequenceEqual([eventId, next]))
+                throw new InvalidOperationException("The relay selected out-of-scope events or missed the pending retry.");
+
+            var disabled = new ServiceCollection();
+            disabled.AddTx02Relay(new ConfigurationBuilder().Build());
+            if (disabled.Any(service => service.ServiceType == typeof(IHostedService)))
+                throw new InvalidOperationException("The relay was registered without explicit opt-in.");
+
+            var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+            {
+                EnvironmentName = Environments.Development
+            });
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:SmsGateway"] = connectionString,
+                ["Tx02:Enabled"] = "true",
+                ["Tx02:ProducerName"] = producer,
+                ["Tx02:Host"] = "127.0.0.1",
+                ["Tx02:User"] = fence.OriginalConfig.UserName,
+                ["Tx02:Password"] = fence.OriginalConfig.Password,
+                ["Tx02:VirtualHost"] = "/"
+            });
+            builder.Services.AddTx02Relay(builder.Configuration);
+            using var host = builder.Build();
+            await host.StartAsync();
+            try
+            {
+                var worker = host.Services.GetServices<IHostedService>().OfType<BackgroundService>().Single();
+                await worker.ExecuteTask!.WaitAsync(timeout);
+            }
+            finally { await host.StopAsync(); }
+
+            if (await store.ReadPendingAsync(eventId, default) is not null)
+                throw new InvalidOperationException("The hosted relay left the replayed event pending.");
+            await RequirePendingAsync(control, next);
+            await RequirePendingAsync(control, other);
+            scope.CommandText = """
+                SELECT COUNT(*) FROM integration.StreamPublishingIds WHERE EventId IN (@next, @other);
+                """;
+            if (await scope.ExecuteScalarAsync() is not 0)
+                throw new InvalidOperationException("The relay allocated an ID after the budget was exhausted or outside its scope.");
+            await using var usedBudget = new SqlCommand("""
+                SELECT Reserved FROM integration.StreamRelayBudgets WHERE Incarnation = @incarnation;
+                """, control);
+            usedBudget.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+            if (await usedBudget.ExecuteScalarAsync() is not 5)
+                throw new InvalidOperationException("The durable journal budget did not account for both attempts.");
+            await VerifyPublicationEvidenceAsync(control, connectionString, eventId, first);
+            Console.WriteLine("HOSTED_RELAY_SCOPED_REPLAY_COMMITTED_CAPACITY_STOPPED_OTHER_OWNER_UNTOUCHED");
+        }
+        finally
+        {
+            scope.CommandText = """
+                DELETE integration.StreamRelayAssignments WHERE EventId IN (@next, @other);
+                DELETE integration.StreamPublishingIds WHERE EventId IN (@next, @other);
+                DELETE integration.PublicationConfirmations WHERE EventId IN (@next, @other);
+                DELETE integration.OutboxEvents WHERE EventId IN (@next, @other);
+                DELETE integration.StreamPublisherAuthorities WHERE ProducerName = @foreign;
+                DELETE integration.StreamProducers WHERE ProducerName = @foreign;
+                """;
+            await scope.ExecuteNonQueryAsync();
+        }
     }
 
     private sealed class SingleEvent(Guid eventId) : IPendingOutbox

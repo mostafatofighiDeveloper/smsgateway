@@ -24,3 +24,5 @@ TX02 ordering risk recorded in TX02_ORDERING.md. Do not wire RabbitMQ Streams un
 The local TCP reset and same-ID replay test passes in `tests/Manual/Tx02ConnectionCut`. Its SQL ownership mode confirmed that the replacement can take the SQL lock and replay the pending event while the previous publisher still has broker access. Fencing before ownership transfer remains a TX02 release gate.
 
 The fenced mode of that test passes on single-node development RabbitMQ. An external operator revokes the old dedicated account and verifies that its connections are gone before authorizing the next generation. SQL records the generation and broker node, keeps uncertain operations pending, and supports operator reconciliation against broker evidence. The operational TX02 relay still needs journal integration and checks against this authority record.
+
+TX02 has an explicitly enabled Generic Host worker and SQL-owned Outbox assignments and per-incarnation capacity budgets. The development scenario verifies scoped selection, replay and safe stop. Automatic assignment and stream rotation remain open.
