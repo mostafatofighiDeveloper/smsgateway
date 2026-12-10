@@ -8,3 +8,5 @@ GitHub is the shared source at home and work; detailed Persian commits and push 
 No live SMS, production changes or real financial execution. No external dependencies selected yet.
 
 Latest increment: SendAttempt domain transitions with 8 passing xUnit cases. Prior revision d73771e. Next: persist stable attempt/result identities with transactional concurrency, and implement admission/receipt contracts. Domain rules alone never authorize provider network sends.
+
+Development database SmsGatewayDB now exists and is ONLINE. No business tables yet. Follow IMPLEMENTATION_CHECKLIST.md as the persistent master checklist. Local connection credentials are never committed. Next: logical schema and transaction contracts.

@@ -12,3 +12,8 @@ No capacity or production-readiness claim. Legacy contracts unavailable.
 Implemented pure transitions, stable result replay checks, provider ID preservation, and retry eligibility restricted to definitive nonacceptance. Ambiguous/accepted outcomes cannot be overwritten by later failures.
 Checks: dotnet test SmsGateway.slnx -c Release — 8 passed; dotnet build SmsGateway.slnx -c Release --no-restore — zero warnings/errors; scripts/Test-Architecture.ps1 — passed.
 Persistence, distributed dedup, ownership enforcement and evidence-reviewed resolution remain unimplemented. This in-memory domain object is not a durability guarantee. Test dependency versions come from installed SDK templates; production dependency/license review remains pending.
+
+## Development database bootstrap
+Executed database/001_CreateDevelopmentDatabase.sql on the user-supplied SQL instance using local ignored configuration. Result: SmsGatewayDB ONLINE. No tables, migrations or production data changed. Script creates the database only when absent. Full implementation tracking: IMPLEMENTATION_CHECKLIST.md.
+Next: logical schema and scoped persistence contracts before creating business tables.
+Verification after bootstrap: Release build passed with zero warnings/errors; 8 domain tests passed; architecture checks passed.
