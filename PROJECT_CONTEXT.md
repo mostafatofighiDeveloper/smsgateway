@@ -1,9 +1,8 @@
 # Project context
 
-Read MASTER_PROMPT.md and AGENTS.md before implementation.
-Baseline commit: 4b5aa75. Active branch: nextgen/bootstrap.
-GitHub origin is shared between home and work. Persian detailed commits; push each commit.
-Current repository is a greenfield documentation pack, with no legacy implementation available.
-Installed target SDK: 10.0.103. See PHASE00_AUDIT.md for evidence and gaps.
-Next: create the mandated project dependency skeleton and targeted architecture tests.
-No external SMS, production mutation or financial execution is authorized.
+Read MASTER_PROMPT.md and AGENTS.md first. Branch: nextgen/bootstrap.
+Last prior commit: d186074; current source revision is obtained with git rev-parse HEAD.
+Six-project skeleton builds with SDK 10.0.103. See IMPLEMENTATION_STATUS.md for exact checks.
+Next: implement pure domain send-attempt transitions with tests, then authenticated contracts and transactional persistence.
+GitHub is the shared source at home and work; detailed Persian commits and push after every commit.
+No live SMS, production changes or real financial execution. No external dependencies selected yet.

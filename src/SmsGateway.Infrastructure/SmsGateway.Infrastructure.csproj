@@ -1,0 +1,2 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../SmsGateway.Application/SmsGateway.Application.csproj" />
+<ProjectReference Include="../SmsGateway.Domain/SmsGateway.Domain.csproj" /></ItemGroup></Project>

@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SmsGateway.Admin/SmsGateway.Admin.csproj" />
+    <Project Path="src/SmsGateway.Api/SmsGateway.Api.csproj" />
+    <Project Path="src/SmsGateway.Application/SmsGateway.Application.csproj" />
+    <Project Path="src/SmsGateway.Contracts/SmsGateway.Contracts.csproj" />
+    <Project Path="src/SmsGateway.Domain/SmsGateway.Domain.csproj" />
+    <Project Path="src/SmsGateway.Infrastructure/SmsGateway.Infrastructure.csproj" />
+  </Folder>
+</Solution>
