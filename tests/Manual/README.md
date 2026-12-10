@@ -35,3 +35,5 @@
 `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --sql-admission-routing`
 
 آزمون به `TX02_SQL_CONNECTION` در دیتابیس توسعه و مایگریشن `RouteAdmissionOutbox` نیاز دارد. نبود مسیر، ظرفیت پر، بازپخش هم‌زمان و بازپخش پس از حذف مسیر را بررسی می‌کند. مسیر موقت پاک می‌شود و سابقهٔ مالی مصنوعی برای ممیزی در دیتابیس توسعه می‌ماند. آزمون به RabbitMQ یا ارسال پیامک نیاز ندارد.
+
+فرمان `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --sql-stream-rotation` تعویض مسیر دو Stream موقت را روی SQL و RabbitMQ توسعه می‌سنجد. آزمون هویت اشتباه مقصد، رویداد معوق، بازپخش درخواست قبلی و انتشار درخواست جدید را بررسی می‌کند. مسیر موقت، حساب‌ها و Streamها پاک می‌شوند و سابقهٔ SQL مصنوعی برای ممیزی باقی می‌ماند.

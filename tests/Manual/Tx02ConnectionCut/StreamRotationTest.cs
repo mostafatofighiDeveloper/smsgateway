@@ -1,0 +1,184 @@
+using System.Data;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Data.SqlClient;
+using RabbitMQ.Stream.Client;
+using SmsGateway.Application;
+using SmsGateway.Infrastructure;
+
+internal static class StreamRotationTest
+{
+    public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout)
+    {
+        var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
+            ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
+        if (!new SqlConnectionStringBuilder(connection).InitialCatalog.Equals("SmsGatewayDB", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The rotation test requires SmsGatewayDB.");
+
+        var id = Guid.NewGuid().ToString("N");
+        var source = "rotate-old-" + id;
+        var next = "rotate-new-" + id;
+        var sourceScope = Guid.NewGuid();
+        var nextScope = Guid.NewGuid();
+        var sourceIncarnation = Guid.NewGuid();
+        var nextIncarnation = Guid.NewGuid();
+        await using var oldOwner = new BrokerFenceFixture(config, endpoint, sourceScope, source, timeout);
+        await using var newOwner = new BrokerFenceFixture(config, endpoint, nextScope, next, timeout);
+        await using var db = new SqlConnection(connection);
+        await db.OpenAsync();
+        var authorities = new SqlStreamPublisherAuthorityStore(connection);
+        await ProvisionSqlAsync(db, oldOwner, authorities, source, sourceIncarnation);
+        await ProvisionSqlAsync(db, newOwner, authorities, next, nextIncarnation);
+
+        await using var setup = new SqlCommand("""
+            INSERT customer.Tenants(Code, DisplayName) VALUES (@producer, N'TX02 rotation fixture');
+            DECLARE @tenant bigint = SCOPE_IDENTITY();
+            INSERT customer.Customers(TenantId, Code) VALUES (@tenant, @producer);
+            DECLARE @customer bigint = SCOPE_IDENTITY();
+            INSERT customer.AdmissionCredit VALUES (@customer, 'IRR', 100);
+            INSERT integration.AdmissionPublisherRoutes VALUES (@customer, @producer);
+            SELECT @customer;
+            """, db);
+        setup.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = source;
+        var customer = (long)(await setup.ExecuteScalarAsync())!;
+        var system = await StreamSystem.Create(config);
+        try
+        {
+            await system.CreateStream(new StreamSpec(source));
+            await system.CreateStream(new StreamSpec(next));
+            try
+            {
+                await WriteMarkerAsync(system, source, sourceIncarnation, timeout);
+                await WriteMarkerAsync(system, next, Guid.NewGuid(), timeout);
+                await oldOwner.ProvisionAsync();
+                await newOwner.ProvisionAsync();
+                var rotation = new StreamRouteRotation(connection);
+                try
+                {
+                    await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
+                    throw new InvalidOperationException("The rotation accepted the wrong destination incarnation.");
+                }
+                catch (InvalidDataException error) when (error.Message.Contains("incarnation", StringComparison.Ordinal)) { }
+
+                await system.DeleteStream(next);
+                await system.CreateStream(new StreamSpec(next));
+                await WriteMarkerAsync(system, next, nextIncarnation, timeout);
+                var admission = new SqlAdmission(connection);
+                var old = await AdmitAsync("old");
+                var oldPending = new SqlPendingOutbox(connection, source);
+                var newPending = new SqlPendingOutbox(connection, next);
+                var oldEvent = (await oldPending.ReadPendingIdsAsync(10, default)).Single();
+                var store = new SqlPublicationStore(connection);
+                var ids = new SqlPublishingIdStore(connection);
+                var budget = new SqlStreamRelayBudget(connection);
+                var oldJournal = new RabbitConfirmedJournal(source, oldOwner.OriginalConfig, ids, authorities, budget);
+                var newJournal = new RabbitConfirmedJournal(next, newOwner.OriginalConfig, ids, authorities, budget);
+                var eventBeforeTransfer = await store.ReadPendingAsync(oldEvent, default)
+                    ?? throw new InvalidOperationException("The old event is absent.");
+                var initialPosition = await oldJournal.AppendConfirmedAsync(eventBeforeTransfer, default);
+                try
+                {
+                    await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
+                    throw new InvalidOperationException("The rotation moved past an unconfirmed event.");
+                }
+                catch (SqlException error) when (error.Number == 51061) { }
+                if (!(await oldPending.ReadPendingIdsAsync(10, default)).SequenceEqual([oldEvent])
+                    || (await newPending.ReadPendingIdsAsync(10, default)).Count != 0)
+                    throw new InvalidOperationException("Rotation changed the old, pending assignment.");
+
+                var oldPump = new OutboxPump(oldPending, new PublishOutboxEvent(store, oldJournal));
+                if (await oldPump.RunOnceAsync(1, default) != 1)
+                    throw new InvalidOperationException("The original stream could not drain its event.");
+                await RequirePositionAsync(db, oldEvent, initialPosition);
+                await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
+                try
+                {
+                    await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
+                    throw new InvalidOperationException("The rotation accepted a stale source route.");
+                }
+                catch (SqlException error) when (error.Number == 51060) { }
+
+                var oldReplay = await AdmitAsync("old");
+                var fresh = await AdmitAsync("new");
+                if (!oldReplay.IsReplay || oldReplay.SubmissionId != old.SubmissionId || fresh.IsReplay)
+                    throw new InvalidOperationException("Rotation did not preserve the old admission identity.");
+                var freshEvent = (await newPending.ReadPendingIdsAsync(10, default)).Single();
+                if (freshEvent == oldEvent || (await oldPending.ReadPendingIdsAsync(10, default)).Count != 0)
+                    throw new InvalidOperationException("A committed event was assigned again during rotation.");
+                var newPump = new OutboxPump(newPending, new PublishOutboxEvent(store, newJournal));
+                if (await newPump.RunOnceAsync(1, default) != 1)
+                    throw new InvalidOperationException("The destination did not publish its new event.");
+                await RequirePositionAsync(db, freshEvent, new JournalPosition(nextIncarnation, next, 1));
+                await RequirePositionAsync(db, oldEvent, initialPosition);
+                Console.WriteLine("WRONG_STREAM_REJECTED_PENDING_BLOCKED_STALE_ROUTE_REJECTED_OLD_DRAINED_NEW_STREAM_VERIFIED");
+
+                async Task<AdmissionResult> AdmitAsync(string key)
+                {
+                    var result = await admission.AdmitAsync(customer, "rotation-fixture", key,
+                        SHA256.HashData(Encoding.UTF8.GetBytes(key)), "+12025550123",
+                        """[{"Encoding":0,"Payload":"41"}]""", "IRR", 10, 1, default);
+                    if (result.ErrorCode is not null)
+                        throw new InvalidOperationException($"Unexpected admission result: {result.ErrorCode}.");
+                    return result;
+                }
+            }
+            finally
+            {
+                try { await system.DeleteStream(next); }
+                finally { await system.DeleteStream(source); }
+            }
+        }
+        finally
+        {
+            await system.Close();
+            await using var cleanup = new SqlCommand(
+                "DELETE integration.AdmissionPublisherRoutes WHERE CustomerId = @customer;", db);
+            cleanup.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task ProvisionSqlAsync(SqlConnection db, BrokerFenceFixture fixture,
+        SqlStreamPublisherAuthorityStore authorities, string producer, Guid incarnation)
+    {
+        await using var command = new SqlCommand("INSERT integration.StreamProducers VALUES (@producer, @producer, 1);", db);
+        command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
+        await command.ExecuteNonQueryAsync();
+        await fixture.RegisterAuthorityAsync(db, producer);
+        await authorities.RegisterIncarnationAsync(producer, incarnation, default);
+        command.CommandText = "INSERT integration.StreamRelayBudgets (Incarnation, Capacity) VALUES (@incarnation, 50);";
+        command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task WriteMarkerAsync(StreamSystem system, string stream, Guid incarnation, TimeSpan timeout)
+    {
+        var received = new TaskCompletionSource<Confirmation>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var producer = await system.CreateRawProducer(new RawProducerConfig(stream)
+        {
+            ConfirmHandler = result => received.TrySetResult(result)
+        });
+        try
+        {
+            await producer.Send(1, new Message(StreamEventPositionReader.EncodeIncarnationMarker(incarnation)));
+            if ((await received.Task.WaitAsync(timeout)).Code != ResponseCode.Ok)
+                throw new InvalidOperationException("The test stream marker was not confirmed.");
+        }
+        finally { await producer.Close(); }
+    }
+
+    private static async Task RequirePositionAsync(SqlConnection db, Guid eventId, JournalPosition position)
+    {
+        await using var command = new SqlCommand("""
+            SELECT c.StreamIncarnation, c.StreamPartition, c.StreamOffset
+            FROM integration.PublicationConfirmations c
+            JOIN integration.OutboxEvents o ON o.EventId = c.EventId AND o.PublishedAt = c.ConfirmedAt
+            WHERE c.EventId = @event;
+            """, db);
+        command.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = eventId;
+        await using var row = await command.ExecuteReaderAsync();
+        if (!await row.ReadAsync() || new JournalPosition(row.GetGuid(0), row.GetString(1), row.GetInt64(2)) != position)
+            throw new InvalidOperationException("The durable publication evidence did not match the journal.");
+    }
+}

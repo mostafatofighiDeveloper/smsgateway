@@ -1,0 +1,78 @@
+using System.Data;
+using Microsoft.Data.SqlClient;
+using RabbitMQ.Stream.Client;
+
+namespace SmsGateway.Infrastructure;
+
+public sealed class StreamRouteRotation(string connectionString)
+{
+    public async Task SwitchAsync(long customerId, string expectedProducer, string destinationProducer,
+        StreamSystemConfig destinationBroker, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(customerId);
+        ValidateProducer(expectedProducer);
+        ValidateProducer(destinationProducer);
+        if (expectedProducer == destinationProducer)
+            throw new ArgumentException("The destination must be a different producer.");
+
+        var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
+        var destination = await authorities.ReadActiveStreamAsync(destinationProducer, token)
+            ?? throw new InvalidOperationException("The destination has no active, registered stream.");
+        if (destinationBroker.VirtualHost != destination.VirtualHost
+            || destinationBroker.UserName != RabbitMqPublisherHandoff.OwnerUser(destination.ScopeId, destination.Generation))
+            throw new InvalidOperationException("The broker account does not match the destination authority.");
+
+        token.ThrowIfCancellationRequested();
+        var broker = await StreamSystem.Create(destinationBroker);
+        try
+        {
+            await new StreamEventPositionReader(broker).VerifyIncarnationAsync(destination.Stream, destination.Incarnation, token);
+        }
+        finally { await broker.Close(); }
+
+        await using var db = new SqlConnection(connectionString);
+        await db.OpenAsync(token);
+        await using var command = new SqlCommand("""
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+            DECLARE @actual nvarchar(128);
+            SELECT @actual = ProducerName FROM integration.AdmissionPublisherRoutes WITH (XLOCK, HOLDLOCK)
+            WHERE CustomerId = @customer;
+            IF @actual IS NULL OR @actual COLLATE Latin1_General_100_BIN2 <> @expected
+                THROW 51060, 'The current publication route changed', 1;
+            IF EXISTS (
+                SELECT 1 FROM messaging.Submissions s WITH (HOLDLOCK)
+                JOIN integration.OutboxEvents o WITH (HOLDLOCK) ON o.SubmissionId = s.Id
+                WHERE s.CustomerId = @customer AND o.EventType = 'AdmissionRecorded' AND o.PublishedAt IS NULL
+            ) THROW 51061, 'Pending admission Outbox events block stream rotation', 1;
+            IF NOT EXISTS (
+                SELECT 1 FROM integration.StreamPublisherAuthorities a WITH (HOLDLOCK)
+                JOIN integration.StreamIncarnations i WITH (HOLDLOCK) ON i.ProducerName = a.ProducerName
+                JOIN integration.StreamRelayBudgets b WITH (HOLDLOCK) ON b.Incarnation = i.Incarnation
+                WHERE a.ProducerName = @destination AND a.ScopeId = @scope AND a.Generation = @generation
+                  AND a.StreamName = @stream AND a.VirtualHost = @vhost
+                  AND i.Incarnation = @incarnation AND b.Reserved <= b.Capacity - 2
+                  AND NOT EXISTS (SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
+                    WHERE ProducerName = a.ProducerName AND CompletedAt IS NULL)
+            ) THROW 51062, 'Destination authority or capacity could not be verified', 1;
+            UPDATE integration.AdmissionPublisherRoutes SET ProducerName = @destination WHERE CustomerId = @customer;
+            COMMIT;
+            """, db);
+        command.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
+        command.Parameters.Add("@expected", SqlDbType.NVarChar, 128).Value = expectedProducer;
+        command.Parameters.Add("@destination", SqlDbType.NVarChar, 128).Value = destinationProducer;
+        command.Parameters.Add("@scope", SqlDbType.UniqueIdentifier).Value = destination.ScopeId;
+        command.Parameters.Add("@generation", SqlDbType.BigInt).Value = destination.Generation;
+        command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = destination.Incarnation;
+        command.Parameters.Add("@stream", SqlDbType.NVarChar, 128).Value = destination.Stream;
+        command.Parameters.Add("@vhost", SqlDbType.NVarChar, 128).Value = destination.VirtualHost;
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    private static void ValidateProducer(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (name.Length > 128 || name != name.Trim())
+            throw new ArgumentException("A valid producer name is required.", nameof(name));
+    }
+}

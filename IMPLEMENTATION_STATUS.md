@@ -115,3 +115,7 @@ Applied ScopeAndBudgetStreamRelay to development SQL; a second application made 
 ## Atomic TX01 assignment to the TX02 owner
 
 Applied migration 20261210183725_RouteAdmissionOutbox to SmsGatewayDB. A second database update applied no changes. The --sql-admission-routing development test checked missing and exhausted routes with zero financial or Outbox effects, concurrent duplicates with one submission, reserve, hold, and assignment, and stable replay after removing the route. A different request hash still conflicted. New admissions with no usable route map to HTTP 503. The test removes its temporary route and retains its synthetic immutable financial evidence. Release build had zero warnings and all 12 solution tests passed. Stream rotation and reconciliation of historic unassigned events remain open.
+
+## TX02 drain-first stream rotation
+
+The --sql-stream-rotation integration scenario ran successfully against development SQL and RabbitMQ. An incorrect destination incarnation and a stale source route were rejected. A broker append without SQL confirmation blocked rotation, then the replay drained on the old stream without duplication. After cutover, the original request retained its submission and publication position, and the new request published on the verified destination. Release built without warnings and all 12 tests passed. Deployment topology testing and controlled admission quiescing before the drain remain open.
