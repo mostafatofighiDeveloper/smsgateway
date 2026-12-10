@@ -8,3 +8,5 @@
 *.pfx
 *.key
 TestResults/
+
+src/SmsGateway.Api/appsettings.Development.json

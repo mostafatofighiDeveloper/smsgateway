@@ -9,3 +9,5 @@ Requires .NET SDK 10.0.103 and PowerShell.
 This is the initial skeleton only. API readiness intentionally returns 503; no SMS submission endpoint is implemented.
 
 For another computer, clone the repository and switch to nextgen/bootstrap. Before work use git pull --ff-only; after a detailed Persian commit use git push. Resolve diverged history deliberately; do not force-push shared work.
+
+Development SQL configuration is stored locally in src/SmsGateway.Api/appsettings.Development.json under ConnectionStrings:SmsGateway. This file is gitignored and must be configured separately on each computer. ASP.NET Core loads it in the Development environment. Encrypt=True; local certificate trust was explicitly authorized. Never commit credentials.
