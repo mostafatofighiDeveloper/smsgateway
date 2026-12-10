@@ -1,0 +1,33 @@
+# Implementation status
+
+Baseline before this increment: d186074; branch nextgen/bootstrap.
+Completed: six-project net10.0 skeleton; SDK 10.0.103 pinned; C#14, nullable and warnings-as-errors; central package management enabled (no external packages yet).
+API liveness exists; readiness returns 503 until durable admission is configured. Admin is a minimal host, not a functional control center.
+Verification: dotnet build SmsGateway.slnx --configuration Release — passed, 0 warnings, 0 errors.
+Verification: ./scripts/Test-Architecture.ps1 — passed direct/transitive project dependency checks.
+Pending: domain invariants and unit tests, authentication, durable storage, actual admin, all messaging paths and integration/fault tests.
+No capacity or production-readiness claim. Legacy contracts unavailable.
+
+## Send-attempt domain increment
+Implemented pure transitions, stable result replay checks, provider ID preservation, and retry eligibility restricted to definitive nonacceptance. Ambiguous/accepted outcomes cannot be overwritten by later failures.
+Checks: dotnet test SmsGateway.slnx -c Release — 8 passed; dotnet build SmsGateway.slnx -c Release --no-restore — zero warnings/errors; scripts/Test-Architecture.ps1 — passed.
+Persistence, distributed dedup, ownership enforcement and evidence-reviewed resolution remain unimplemented. This in-memory domain object is not a durability guarantee. Test dependency versions come from installed SDK templates; production dependency/license review remains pending.
+
+## Development database bootstrap
+Executed database/001_CreateDevelopmentDatabase.sql on the user-supplied SQL instance using local ignored configuration. Result: SmsGatewayDB ONLINE. No tables, migrations or production data changed. Script creates the database only when absent. Full implementation tracking: IMPLEMENTATION_CHECKLIST.md.
+Next: logical schema and scoped persistence contracts before creating business tables.
+Verification after bootstrap: Release build passed with zero warnings/errors; 8 domain tests passed; architecture checks passed.
+
+Static legacy review started. Evidence and compatibility criteria are recorded in LEGACY_AUDIT.md. Full financial, SQL and provider validation remains open.
+
+Legacy finance and staging SQL findings recorded in LEGACY_AUDIT.md. Production and test services were not started. Documentation check: git diff --cached --check.
+
+Legacy settlement/refund source review recorded. SQL-side settlement and refund triggers remain unverified. Documentation check: git diff --cached --check.
+
+Read-only SQL catalog inspection completed. Settlement and refund timing remain unverified. See LEGACY_AUDIT.md.
+
+V5 core logical model and TX01–TX20 are documented. Documentation validation: git diff --cached --check. Schema and runtime unchanged.
+
+InitialTenantScope applied to development SmsGatewayDB. A second EF database update applied zero migrations. A rolled-back SQL probe passed valid inserts, duplicate customer code rejection, orphan rejection and migration history. Release build passed with zero warnings/errors, all 8 domain tests passed, and architecture verification passed. EF tooling 10.0.3 warned about runtime 10.0.15. Pkcs is pinned to 10.0.15 following restore audit. Remaining schemas and upgrade from legacy are pending.
+
+AdmissionOutbox applied to SmsGatewayDB with dotnet ef database update --project src/SmsGateway.Infrastructure. Replay applied zero migrations. Rolled-back SQL probe passed insertion of submission/message/part/claim and unpublished event, rejection of duplicate and cross-customer claims, and migration history. Release build clean, 8 tests and architecture check passed. TX01 reservation, same-key hash comparison in the application, and TX02 publisher are pending.

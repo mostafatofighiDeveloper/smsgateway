@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+.vs/
+.env
+.env.*
+!.env.example
+*.user
+*.pfx
+*.key
+TestResults/
+
+src/SmsGateway.Api/appsettings.Development.json

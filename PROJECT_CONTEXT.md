@@ -1,0 +1,18 @@
+# Project context
+
+Read MASTER_PROMPT.md and AGENTS.md first. Branch: nextgen/bootstrap.
+Last prior commit: d186074; current source revision is obtained with git rev-parse HEAD.
+Six-project skeleton builds with SDK 10.0.103. See IMPLEMENTATION_STATUS.md for exact checks.
+Next: implement pure domain send-attempt transitions with tests, then authenticated contracts and transactional persistence.
+GitHub is the shared source at home and work; detailed Persian commits and push after every commit.
+No live SMS, production changes or real financial execution. No external dependencies selected yet.
+
+Latest increment: SendAttempt domain transitions with 8 passing xUnit cases. Prior revision d73771e. Next: persist stable attempt/result identities with transactional concurrency, and implement admission/receipt contracts. Domain rules alone never authorize provider network sends.
+
+Development database SmsGatewayDB now exists and is ONLINE. No business tables yet. Follow IMPLEMENTATION_CHECKLIST.md as the persistent master checklist. Local connection credentials are never committed. Next: logical schema and transaction contracts.
+
+Legacy reference now available locally in sms-platform-master. See LEGACY_AUDIT.md. Earlier notes about unavailable source describe the original snapshot.
+
+Schema design baseline: DATABASE_DESIGN.md and TRANSACTION_CONTRACTS.md. Legacy is a compatibility reference. Next: map remaining relations and implement acceptance-side constraints in a development migration.
+
+AdmissionOutbox is applied on development SQL. Next wire TX01 application orchestration, hash/claim replay semantics and reservations, then TX02 publication and journal confirmation.
