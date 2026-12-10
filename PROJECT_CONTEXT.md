@@ -14,3 +14,5 @@ Development database SmsGatewayDB now exists and is ONLINE. No business tables y
 Legacy reference now available locally in sms-platform-master. See LEGACY_AUDIT.md. Earlier notes about unavailable source describe the original snapshot.
 
 Schema design baseline: DATABASE_DESIGN.md and TRANSACTION_CONTRACTS.md. Legacy is a compatibility reference. Next: map remaining relations and implement acceptance-side constraints in a development migration.
+
+AdmissionOutbox is applied on development SQL. Next wire TX01 application orchestration, hash/claim replay semantics and reservations, then TX02 publication and journal confirmation.
