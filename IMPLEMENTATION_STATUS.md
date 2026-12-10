@@ -57,3 +57,5 @@ SqlPublishingIdStore now exposes the persisted EventId-to-producer/publishing-ID
 Ordering review found that higher publishing IDs arriving before lower IDs can cause broker deduplication to suppress the lower event. TX02_ORDERING.md records the serialized producer and stop-on-unknown contract. SQL producer-name validation now rejects surrounding whitespace.
 
 Five-step publication review: official RabbitMQ Streams behavior checked; SQL producer name validation tightened; worker test proves unknown confirmation stops before later events; development SQL replay and producer-conflict checks passed; Release build and 11 tests passed. Serialized producer/stream integration remains pending.
+
+RabbitMQ.Stream.Client 1.13.0 was added. StreamPublicationProbe can enqueue with SQL-assigned publishing ID and stable producer name. It does not interpret broker confirmations and is disconnected from the API and OutboxPump. No stream listener was found on local port 5552, so a live publish test was not performed.
