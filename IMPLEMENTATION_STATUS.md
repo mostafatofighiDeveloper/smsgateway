@@ -45,3 +45,5 @@ RabbitMQ.Client 7.3.0 quorum publication prototype compiles with publisher confi
 Safety correction: RabbitConfirmedJournal now rejects unsupported publication before any RabbitMQ side effect. Build Release passed with zero warnings/errors. Stable stream publishing remains pending.
 
 OutboxPump and SqlPendingOutbox added. A bounded pass reads pending AdmissionRecorded IDs in order and invokes TX02 for each. Release build clean; 8 tests passed. Host wiring and confirmed journal remain pending.
+
+Outbox pump regression checks added. Unknown journal result leaves event pending; confirmed result is removed from next pass. dotnet test SmsGateway.slnx -c Release passed 10/10. Real broker confirmation and host wiring remain pending.
