@@ -2,6 +2,12 @@ using System.Net;
 using System.Text;
 using RabbitMQ.Stream.Client;
 
+if (args is ["--sql-admission-routing"])
+{
+    await AdmissionRoutingTest.RunAsync();
+    return;
+}
+
 const ulong eventId = 1;
 const ulong markerId = 2;
 const string producerName = "tx02-cut";

@@ -32,9 +32,14 @@ public sealed class SqlAdmission(string connectionString)
                 throw new InvalidOperationException("Admission returned no result.");
             return new(reader.GetInt64(0), reader.GetBoolean(1), null);
         }
-        catch (SqlException error) when (error.Number is 51002 or 51004)
+        catch (SqlException error) when (error.Number is 51002 or 51004 or 51058)
         {
-            return new(null, false, error.Number == 51002 ? "idempotency_conflict" : "credit_unavailable");
+            return new(null, false, error.Number switch
+            {
+                51002 => "idempotency_conflict",
+                51004 => "credit_unavailable",
+                _ => "publication_route_unavailable"
+            });
         }
     }
 }

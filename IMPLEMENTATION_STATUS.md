@@ -111,3 +111,7 @@ Applied migration 20261210181440_PersistStreamIncarnation on SmsGatewayDB and ve
 ## Scoped and capacity-limited TX02 host
 
 Applied ScopeAndBudgetStreamRelay to development SQL; a second application made no changes. The --sql-operational-relay scenario verified default-off registration, selection of assigned IDs with replay first, a hosted retry that retained its original position, and a capacity stop with no publishing ID for either the next event or the other owner. Two attempts permanently reserved four slots in addition to the head marker. Release build succeeded with zero warnings and all 12 solution tests passed. Automatic TX01 assignment, stream rotation and deployment-topology tests remain open.
+
+## Atomic TX01 assignment to the TX02 owner
+
+Applied migration 20261210183725_RouteAdmissionOutbox to SmsGatewayDB. A second database update applied no changes. The --sql-admission-routing development test checked missing and exhausted routes with zero financial or Outbox effects, concurrent duplicates with one submission, reserve, hold, and assignment, and stable replay after removing the route. A different request hash still conflicted. New admissions with no usable route map to HTTP 503. The test removes its temporary route and retains its synthetic immutable financial evidence. Release build had zero warnings and all 12 solution tests passed. Stream rotation and reconciliation of historic unassigned events remain open.

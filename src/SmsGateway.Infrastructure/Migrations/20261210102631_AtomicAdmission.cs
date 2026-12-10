@@ -25,7 +25,10 @@ namespace SmsGateway.Infrastructure.Migrations
                 );
                 """);
 
-            migrationBuilder.Sql("""
+            migrationBuilder.Sql(AdmitDefinition);
+        }
+
+        internal const string AdmitDefinition = """
                 CREATE PROCEDURE messaging.Admit
                     @CustomerId bigint, @ClientScope nvarchar(128), @Key nvarchar(128),
                     @RequestHash varbinary(32), @Recipient varchar(20), @Parts nvarchar(max),
@@ -101,8 +104,7 @@ namespace SmsGateway.Infrastructure.Migrations
                         THROW;
                     END CATCH;
                 END;
-                """);
-        }
+                """;
 
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)

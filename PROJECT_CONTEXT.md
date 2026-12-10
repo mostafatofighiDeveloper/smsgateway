@@ -26,3 +26,5 @@ The local TCP reset and same-ID replay test passes in `tests/Manual/Tx02Connecti
 The fenced mode of that test passes on single-node development RabbitMQ. An external operator revokes the old dedicated account and verifies that its connections are gone before authorizing the next generation. SQL records the generation and broker node, keeps uncertain operations pending, and supports operator reconciliation against broker evidence. The operational TX02 relay still needs journal integration and checks against this authority record.
 
 TX02 has an explicitly enabled Generic Host worker and SQL-owned Outbox assignments and per-incarnation capacity budgets. The development scenario verifies scoped selection, replay and safe stop. Automatic assignment and stream rotation remain open.
+
+TX01 now routes an authenticated customer via integration.AdmissionPublisherRoutes and commits the owner assignment with credit reservation and Outbox. New requests require a usable route. Existing claims replay without a new route check.

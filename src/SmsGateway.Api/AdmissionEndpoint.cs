@@ -51,7 +51,12 @@ internal static class AdmissionEndpoint
             var result = await new SqlAdmission(connection).AdmitAsync(customer, scope, key, SHA256.HashData(canonical),
                 request.Recipient, JsonSerializer.Serialize(parts), currency, price, policy, cancellationToken);
             if (result.ErrorCode is { } error)
-                return Failure(error == "idempotency_conflict" ? 409 : 422, error);
+                return Failure(error switch
+                {
+                    "idempotency_conflict" => 409,
+                    "publication_route_unavailable" => 503,
+                    _ => 422
+                }, error);
             return Results.Ok(new { result.SubmissionId, result.IsReplay, status = "pending_publication" });
         }
         catch (SqlException)
