@@ -16,3 +16,5 @@ Legacy reference now available locally in sms-platform-master. See LEGACY_AUDIT.
 Schema design baseline: DATABASE_DESIGN.md and TRANSACTION_CONTRACTS.md. Legacy is a compatibility reference. Next: map remaining relations and implement acceptance-side constraints in a development migration.
 
 AdmissionOutbox is applied on development SQL. Next wire TX01 application orchestration, hash/claim replay semantics and reservations, then TX02 publication and journal confirmation.
+
+TX01 SQL core runs through messaging.Admit. Next wire authenticated input, canonical hashing, trusted pricing and ledger integration, with concurrent and ambiguous-commit tests before enabling acceptance.
