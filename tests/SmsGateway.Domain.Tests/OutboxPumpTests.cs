@@ -31,6 +31,32 @@ public sealed class OutboxPumpTests
         Assert.Equal(id, journal.LastEventId);
     }
 
+    [Fact]
+    public async Task UnknownConfirmationStopsBeforeLaterEvents()
+    {
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var store = new OrderedStore(first, second);
+        var journal = new Journal { Fail = true };
+        await Assert.ThrowsAsync<IOException>(() =>
+            new OutboxPump(store, new PublishOutboxEvent(store, journal)).RunOnceAsync(10, default));
+        Assert.Equal(first, journal.LastEventId);
+        Assert.Empty(store.Confirmed);
+    }
+
+    private sealed class OrderedStore(params Guid[] ids) : IPublicationStore, IPendingOutbox
+    {
+        public List<Guid> Confirmed { get; } = [];
+        public Task<IReadOnlyList<Guid>> ReadPendingIdsAsync(int limit, CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<Guid>>(ids);
+        public Task<PublicationEvent?> ReadPendingAsync(Guid eventId, CancellationToken token) =>
+            Task.FromResult<PublicationEvent?>(new PublicationEvent(eventId, "AdmissionRecorded", 1, "{}"));
+        public Task ConfirmAsync(Guid eventId, JournalPosition position, CancellationToken token)
+        {
+            Confirmed.Add(eventId);
+            return Task.CompletedTask;
+        }
+    }
     private sealed class Store(Guid id) : IPublicationStore, IPendingOutbox
     {
         public Guid? PendingId { get; private set; } = id;

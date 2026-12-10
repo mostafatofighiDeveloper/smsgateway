@@ -18,3 +18,5 @@ Schema design baseline: DATABASE_DESIGN.md and TRANSACTION_CONTRACTS.md. Legacy 
 AdmissionOutbox is applied on development SQL. Next wire TX01 application orchestration, hash/claim replay semantics and reservations, then TX02 publication and journal confirmation.
 
 TX01 SQL core runs through messaging.Admit. Next wire authenticated input, canonical hashing, trusted pricing and ledger integration, with concurrent and ambiguous-commit tests before enabling acceptance.
+
+TX02 ordering risk recorded in TX02_ORDERING.md. Do not wire RabbitMQ Streams until publishing ID allocation and single-producer send order are coupled and fault-tested.

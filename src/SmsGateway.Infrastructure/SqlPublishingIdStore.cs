@@ -9,7 +9,7 @@ public sealed class SqlPublishingIdStore(string connectionString)
         CancellationToken cancellationToken)
     {
         if (eventId == Guid.Empty) throw new ArgumentException("Event ID required.", nameof(eventId));
-        if (string.IsNullOrWhiteSpace(producerName) || producerName.Length > 128)
+        if (string.IsNullOrWhiteSpace(producerName) || producerName.Length > 128 || producerName != producerName.Trim())
             throw new ArgumentException("Valid producer name required.", nameof(producerName));
 
         await using var connection = new SqlConnection(connectionString);

@@ -53,3 +53,7 @@ Added outbox identity/schema/envelope validation before journal append. ADR_001_
 StreamPublishingIds migration applied to SmsGatewayDB. AllocatePublishingId maps EventId to a single producer and monotonic publishing ID in an owned SQL transaction. Repeating the same event returns the same ID. Development SQL probe passed; dotnet test SmsGateway.slnx -c Release passed 10/10. Stream client integration remains pending.
 
 SqlPublishingIdStore now exposes the persisted EventId-to-producer/publishing-ID allocation to infrastructure code. It does not publish to RabbitMQ.
+
+Ordering review found that higher publishing IDs arriving before lower IDs can cause broker deduplication to suppress the lower event. TX02_ORDERING.md records the serialized producer and stop-on-unknown contract. SQL producer-name validation now rejects surrounding whitespace.
+
+Five-step publication review: official RabbitMQ Streams behavior checked; SQL producer name validation tightened; worker test proves unknown confirmation stops before later events; development SQL replay and producer-conflict checks passed; Release build and 11 tests passed. Serialized producer/stream integration remains pending.
