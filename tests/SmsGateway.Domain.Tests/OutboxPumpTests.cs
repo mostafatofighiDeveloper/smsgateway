@@ -44,6 +44,26 @@ public sealed class OutboxPumpTests
         Assert.Empty(store.Confirmed);
     }
 
+    [Fact]
+    public async Task InvalidJournalPositionLeavesEventPending()
+    {
+        var id = Guid.NewGuid();
+        var store = new Store(id);
+        var journal = new InvalidJournal();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new OutboxPump(store, new PublishOutboxEvent(store, journal)).RunOnceAsync(10, default));
+
+        Assert.Equal(id, store.PendingId);
+        Assert.Equal(0, store.Confirmations);
+    }
+
+    private sealed class InvalidJournal : IConfirmedJournal
+    {
+        public Task<JournalPosition> AppendConfirmedAsync(PublicationEvent publication, CancellationToken token) =>
+            Task.FromResult(new JournalPosition(Guid.Empty, "test", 0));
+    }
+
     private sealed class OrderedStore(params Guid[] ids) : IPublicationStore, IPendingOutbox
     {
         public List<Guid> Confirmed { get; } = [];
