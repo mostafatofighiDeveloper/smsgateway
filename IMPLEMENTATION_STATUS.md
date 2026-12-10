@@ -101,3 +101,5 @@ The `--sql-ownership-fenced` and `--sql-ownership-reconcile` development runs re
 ## TX02 shared-stream offset lookup
 
 The --shared-stream-offset development scenario published interleaved events from two producers, then replayed the target ID. The reader returned offset 1 and rejected absent, conflicting, and physically duplicated events. Release build and all 12 solution tests passed. A trusted range and stream incarnation are still required for operational wiring.
+
+The shared-stream reader now verifies an incarnation marker at offset 0 and returns a typed journal position. The development test recreated the stream with the same name and reinserted the same event at offset 2. Lookup with the original incarnation was rejected and lookup with the replacement incarnation returned offset 2. The operational relay still needs persisted provisioning evidence and a trusted upper bound.
