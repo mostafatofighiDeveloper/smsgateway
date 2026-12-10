@@ -21,3 +21,5 @@ Verification after bootstrap: Release build passed with zero warnings/errors; 8 
 Static legacy review started. Evidence and compatibility criteria are recorded in LEGACY_AUDIT.md. Full financial, SQL and provider validation remains open.
 
 Legacy finance and staging SQL findings recorded in LEGACY_AUDIT.md. Production and test services were not started. Documentation check: git diff --cached --check.
+
+Legacy settlement/refund source review recorded. SQL-side settlement and refund triggers remain unverified. Documentation check: git diff --cached --check.
