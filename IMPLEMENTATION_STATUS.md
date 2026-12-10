@@ -19,3 +19,5 @@ Next: logical schema and scoped persistence contracts before creating business t
 Verification after bootstrap: Release build passed with zero warnings/errors; 8 domain tests passed; architecture checks passed.
 
 Static legacy review started. Evidence and compatibility criteria are recorded in LEGACY_AUDIT.md. Full financial, SQL and provider validation remains open.
+
+Legacy finance and staging SQL findings recorded in LEGACY_AUDIT.md. Production and test services were not started. Documentation check: git diff --cached --check.
