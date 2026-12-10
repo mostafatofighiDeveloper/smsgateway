@@ -49,3 +49,5 @@ OutboxPump and SqlPendingOutbox added. A bounded pass reads pending AdmissionRec
 Outbox pump regression checks added. Unknown journal result leaves event pending; confirmed result is removed from next pass. dotnet test SmsGateway.slnx -c Release passed 10/10. Real broker confirmation and host wiring remain pending.
 
 Added outbox identity/schema/envelope validation before journal append. ADR_001_STREAM_PUBLICATION.md records the stable producer and publishing-ID protocol required for live RabbitMQ Streams deduplication. No broker messages were sent.
+
+StreamPublishingIds migration applied to SmsGatewayDB. AllocatePublishingId maps EventId to a single producer and monotonic publishing ID in an owned SQL transaction. Repeating the same event returns the same ID. Development SQL probe passed; dotnet test SmsGateway.slnx -c Release passed 10/10. Stream client integration remains pending.
