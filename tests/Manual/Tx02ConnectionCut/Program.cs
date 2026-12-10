@@ -15,6 +15,12 @@ var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD")
     ?? throw new InvalidOperationException("TX02_RABBIT_PASSWORD is required.");
 var timeout = TimeSpan.FromSeconds(15);
 var directConfig = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password };
+if (args is ["--shared-stream-offset"])
+{
+    await SharedStreamOffsetTest.RunAsync(directConfig, stream, timeout);
+    return;
+}
+
 if (args is [var mode])
 {
     var scenario = mode switch

@@ -97,3 +97,7 @@ Ran `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -
 ## TX02 broker offset and SQL evidence
 
 The `--sql-ownership-fenced` and `--sql-ownership-reconcile` development runs read offset 0 both before and after replaying publishing ID 1. The stream contained one copy before the marker. `SqlPublicationStore` persisted that exact position on the synthetic event and updated the Outbox timestamp in the same SQL transaction. Repeating the exact position succeeded and SQL rejected an offset conflict with 51031. All 12 solution tests passed. The test stream has a fixture-assigned incarnation. Automatic event-to-offset lookup and production stream incarnation remain open.
+
+## TX02 shared-stream offset lookup
+
+The --shared-stream-offset development scenario published interleaved events from two producers, then replayed the target ID. The reader returned offset 1 and rejected absent, conflicting, and physically duplicated events. Release build and all 12 solution tests passed. A trusted range and stream incarnation are still required for operational wiring.
