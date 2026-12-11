@@ -2,7 +2,7 @@
 
 ## ۱۱ دسامبر ۲۰۲۶
 
-هر سه بستهٔ شبیه‌ساز در آزمون Kestrel، بازپخش درخواست، تأیید DLR و ثبت SQL را گذراندند. اجرای IIS به دسترسی Administrator نیاز دارد. [گزارش شبیه‌ساز](PROVIDER_SIMULATOR_REPORT.md).
+هر سه بستهٔ شبیه‌ساز روی Kestrel و سپس روی IIS، بازپخش درخواست، تأیید DLR و ثبت SQL را گذراندند. [گزارش شبیه‌ساز](PROVIDER_SIMULATOR_REPORT.md).
 
 چهار رقابت TX12 با claim و intent روی SQL توسعه موفق شدند. چهار آزادسازی TX10، هشت سطر دفتر کل متوازن و اعتبار نهایی ۹۸ ثبت شد. [گزارش لغو](TX12_TX10_CANCELLATION_REPORT.md).
 
