@@ -32,3 +32,5 @@ TX01 now routes an authenticated customer via integration.AdmissionPublisherRout
 TX14 now has a bounded, explicitly invoked Stream materializer. The SQL admission projection and incarnation checkpoint share a transaction. Development RabbitMQ replay recovered broker tracking after a post-commit disconnect. The report and next task are in TX14_STORAGE_PREFLIGHT_REPORT.md and NEXT_TASK.md.
 
 The TX14 transfer materializer can run as an opt-in Generic Host worker for one confirmed range. The API registration ships disabled. Cutover still requires independent TX14 preflight.
+
+TX14 now verifies the destination write fence and last user offset before changing the SQL route. The operator keeps that fence in place through cutover and releases the scoped write permission after confirming the SQL commit.

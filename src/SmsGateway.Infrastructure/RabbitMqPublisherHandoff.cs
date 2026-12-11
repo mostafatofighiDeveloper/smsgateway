@@ -81,6 +81,59 @@ public sealed class RabbitMqPublisherHandoff(HttpClient management)
 
     public static string StreamPattern(string stream) => $"\\A{Regex.Escape(stream)}\\z";
 
+    internal async Task<string> VerifyDestinationWriteFenceAsync(ActiveStreamPublisher destination, CancellationToken token)
+    {
+        var node = await ReadSingleRunningNodeAsync(token);
+        var vhost = Uri.EscapeDataString(destination.VirtualHost);
+        var stream = Uri.EscapeDataString(destination.Stream);
+        var owner = OwnerUser(destination.ScopeId, destination.Generation);
+        var pattern = StreamPattern(destination.Stream);
+        await RequireUntaggedUserAsync(owner, token);
+        var ownerPermissions = await ReadAsync($"api/users/{owner}/permissions", token);
+        if (ownerPermissions.GetArrayLength() != 1
+            || ownerPermissions[0].GetProperty("vhost").GetString() != destination.VirtualHost
+            || ownerPermissions[0].GetProperty("read").GetString() != pattern
+            || ownerPermissions[0].GetProperty("write").GetString() != Denied
+            || ownerPermissions[0].GetProperty("configure").GetString() != Denied)
+            throw new InvalidOperationException("The TX14 destination owner must be read-only until SQL cutover.");
+
+        var operatorIdentity = await ReadAsync("api/whoami", token);
+        var operatorName = operatorIdentity.GetProperty("name").GetString()
+            ?? throw new InvalidOperationException("The broker did not identify the cutover operator.");
+        var permissions = await ReadAsync($"api/vhosts/{vhost}/permissions", token);
+        foreach (var permission in permissions.EnumerateArray())
+        {
+            // The management principal is trusted to refrain from data-plane writes during cutover.
+            if (permission.GetProperty("user").GetString() == operatorName)
+                continue;
+            var write = permission.GetProperty("write").GetString();
+            if (permission.GetProperty("configure").GetString() != Denied
+                || (write != Denied && !IsExactOtherResource(write, destination.Stream)))
+                throw new InvalidOperationException("A broker account can write to the TX14 destination or has an unverified permission.");
+        }
+
+        var publishers = await ReadAsync($"api/stream/publishers/{vhost}/{stream}", token);
+        var amqpConnections = await ReadAsync($"api/vhosts/{vhost}/connections", token);
+        if (publishers.GetArrayLength() != 0)
+            throw new InvalidOperationException("Live destination Stream publishers prevent TX14 cutover.");
+        if (amqpConnections.EnumerateArray().Any(connection => connection.GetProperty("user").GetString() != operatorName
+            && !connection.GetProperty("protocol").ToString().StartsWith("Stream", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Live non-operator connections using an unverified protocol prevent TX14 cutover.");
+        if (await ReadSingleRunningNodeAsync(token) != node)
+            throw new InvalidOperationException("The destination node changed during fence verification.");
+        return node;
+
+        static bool IsExactOtherResource(string? value, string destinationStream)
+        {
+            if (value is null || !value.StartsWith("\\A", StringComparison.Ordinal)
+                || !value.EndsWith("\\z", StringComparison.Ordinal))
+                return false;
+            var literal = Regex.Unescape(value[2..^2]);
+            return literal.Length > 0 && literal.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-')
+                && literal != destinationStream && StreamPattern(literal) == value;
+        }
+    }
+
     private async Task<string> ReadSingleRunningNodeAsync(CancellationToken token)
     {
         var nodes = await ReadAsync("api/nodes", token);

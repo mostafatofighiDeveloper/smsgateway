@@ -38,3 +38,15 @@ Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد 
 - `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --sql-stream-rotation` رگرسیون گردش عادی را گذراند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر هشدار و خطا موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
 
 این کارگر برای یک بازهٔ ثابتِ انتقال است. تاریخچهٔ بازه و نشانگر پایانی باید پیش از ثبت watermark روی مقصد کپی شده باشند. در آزمون اولیه، درج داده بعد از ثبت watermark کارگزار باعث شکاف offset شد و پیش‌بررسی آن را رد کرد. سناریوی نهایی ابتدا کپی بازه را کامل کرد. پوشش دریافت پیوسته پس از cutover و توپولوژی چندمیزبانه باز است.
+
+## محافظت انتهای تاریخچهٔ مقصد
+
+پیش از cutover، اپراتور واردکردن تاریخچه را تمام می‌کند، تأییدهای انتشار را دریافت می‌کند، ناشر واردکننده را می‌بندد و حساب مقصد را برای همان Stream فقط‌خواندنی می‌کند. کنترل TX14 دسترسی مقصد و سایر حساب‌های vhost، نبود ناشر فعال روی مقصد و نبود اتصال غیرمجاز با پروتکل دیگر را بررسی می‌کند. هویت گره و این محدودیت‌ها پیش از کنترل انتهای تاریخچه بازبینی می‌شوند. حساب مدیریتیِ احرازشده از کنترل ACL معاف است و باید در این بازه از انتشار و تغییر مجوز خودداری کند.
+
+پیش‌بررسی از آخرین دستهٔ دادهٔ کاربر در RabbitMQ شروع می‌کند و موقعیت آخر آن را با نشانگر پایان تطبیق می‌دهد. دادهٔ داخلی ثبت watermark به‌عنوان پیام اضافی محاسبه نمی‌شود. قفل‌های هر دو مالک تا ثبت تغییر مسیر در SQL نگه داشته می‌شوند و کنترل TX14 در این بازه مجوز نوشتن نمی‌دهد. پس از تأیید commit در SQL، بازگرداندن مجوز محدود نوشتن به مالک مقصد یک اقدام جداگانهٔ اپراتوری است. [معنای موقعیت آخر و دادهٔ ثبت offset در RabbitMQ](https://www.rabbitmq.com/docs/streams)
+
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-dirty-tail` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای اجرا شد. پس از تطبیق checkpointها، اپراتور آزمون یک کپی اضافی از رویداد تأییدشده را بعد از نشانگر پایانی منتشر کرد. کنترل انتهای تاریخچه cutover را رد کرد و SQL درخواست تازه را نپذیرفت. اثر پایدار و هر دو watermark ثابت ماندند.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-destination` کنترل مثبتِ مقصد سالم و رد مقصد دارای مجوز نوشتن را پوشش داد. `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --sql-stream-rotation` رگرسیون گردش عادی را پوشش داد.
+- `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
+
+آزمون، append تأییدشده پیش از بررسی نهایی را پوشش می‌دهد. رقابت با اپراتور ممتاز، انتشار تأییدنشدهٔ درحال‌پرواز و خرابی روی میزبان‌های مستقل در این آزمون پوشش ندارند.

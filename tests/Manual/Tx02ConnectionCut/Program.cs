@@ -22,7 +22,7 @@ var password = Environment.GetEnvironmentVariable("TX02_RABBIT_PASSWORD")
 var timeout = TimeSpan.FromSeconds(15);
 var directConfig = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password };
 if (args is ["--sql-stream-rotation"] or ["--sql-stream-rotation-load"] or ["--sql-stream-rotation-load-short"]
-    or ["--tx14-preflight"] or ["--tx14-destination"])
+    or ["--tx14-preflight"] or ["--tx14-destination"] or ["--tx14-dirty-tail"])
 {
     int? replayAllowance = args[0] switch
     {
@@ -31,7 +31,8 @@ if (args is ["--sql-stream-rotation"] or ["--sql-stream-rotation-load"] or ["--s
         _ => null
     };
     await StreamRotationTest.RunAsync(directConfig, endpoint, timeout, replayAllowance,
-        args[0].StartsWith("--tx14", StringComparison.Ordinal), args[0] == "--tx14-destination");
+        args[0].StartsWith("--tx14", StringComparison.Ordinal), args[0] is "--tx14-destination" or "--tx14-dirty-tail",
+        args[0] == "--tx14-dirty-tail");
     return;
 }
 

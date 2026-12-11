@@ -53,6 +53,13 @@ internal sealed class BrokerFenceFixture : IAsyncDisposable
         permissions.EnsureSuccessStatusCode();
     }
 
+    public async Task SealDestinationAsync()
+    {
+        using var permissions = await management.PutAsJsonAsync(PermissionPath + OriginalConfig.UserName,
+            new { configure = "(?!)", write = "(?!)", read = RabbitMqPublisherHandoff.StreamPattern(stream) });
+        permissions.EnsureSuccessStatusCode();
+    }
+
     public async Task RegisterAuthorityAsync(SqlConnection control, string producer)
     {
         await using var command = new SqlCommand("""

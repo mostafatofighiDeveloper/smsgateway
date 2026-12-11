@@ -36,26 +36,24 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
         if (destinationBroker.VirtualHost != authority.VirtualHost
             || destinationBroker.UserName != RabbitMqPublisherHandoff.OwnerUser(authority.ScopeId, authority.Generation))
             throw new InvalidOperationException("The destination credential does not match the SQL authority.");
+        var destinationNode = await handoff.VerifyDestinationWriteFenceAsync(authority, token);
         var broker = await StreamSystem.Create(destinationBroker);
         try
         {
-            await new StreamEventPositionReader(broker).VerifyPublicationPrefixAsync(authority.Stream,
-                authority.Incarnation, result.Publications, token);
+            var reader = new StreamEventPositionReader(broker);
+            await reader.VerifyPublicationPrefixAsync(authority.Stream, authority.Incarnation, result.Publications, token);
             if (await broker.QueryOffset(ConsumerReference, authority.Stream) != (ulong)expectedWatermark)
                 throw new InvalidOperationException("The destination consumer watermark does not match the verified history.");
-            var producerProbe = await broker.CreateRawProducer(new RawProducerConfig(authority.Stream) { Reference = destination });
-            try
-            {
-                if (await producerProbe.GetLastPublishingId() != 0)
-                    throw new InvalidOperationException("The destination already has an active publishing history.");
-            }
-            finally { await producerProbe.Close(); }
+            if (await broker.QuerySequence(destination, authority.Stream) != 0)
+                throw new InvalidOperationException("The destination already has an active publishing history.");
+            await VerifyFenceAsync(result.Authority, previousGeneration, result.Node, token);
+            if (await handoff.VerifyDestinationWriteFenceAsync(authority, token) != destinationNode)
+                throw new InvalidOperationException("The destination node changed during TX14 preflight.");
+            await reader.VerifyLastUserOffsetAsync(authority.Stream, expectedWatermark + 1, token);
+            await new StreamRouteRotation(connectionString).SwitchVerifiedAsync(customerId, source, destination,
+                authority, result.Evidence, token);
         }
         finally { await broker.Close(); }
-
-        await VerifyFenceAsync(result.Authority, previousGeneration, result.Node, token);
-        await new StreamRouteRotation(connectionString).SwitchVerifiedAsync(customerId, source, destination,
-            authority, result.Evidence, token);
         return result.Evidence;
     }
 

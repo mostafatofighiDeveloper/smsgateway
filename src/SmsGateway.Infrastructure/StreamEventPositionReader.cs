@@ -34,6 +34,33 @@ public sealed class StreamEventPositionReader(StreamSystem system)
         await ScanAsync(stream, incarnation, null, last + 1, null, token, publications);
     }
 
+    internal async Task VerifyLastUserOffsetAsync(string stream, long expectedOffset, CancellationToken token)
+    {
+        var result = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+        token.ThrowIfCancellationRequested();
+        var consumer = await system.CreateRawConsumer(new RawConsumerConfig(stream)
+        {
+            OffsetSpec = new OffsetTypeLast(),
+            MessageHandler = (_, context, _) =>
+            {
+                // Last starts at the last user chunk, even when tracking data was appended later.
+                result.TrySetResult(context.ChunkId + (ulong)context.ChunkMessagesCount - 1);
+                return Task.CompletedTask;
+            },
+            ConnectionClosedHandler = _ =>
+            {
+                result.TrySetException(new IOException("The journal consumer disconnected during tail verification."));
+                return Task.CompletedTask;
+            }
+        });
+        try
+        {
+            if (await result.Task.WaitAsync(TimeSpan.FromSeconds(15), token) != (ulong)expectedOffset)
+                throw new InvalidDataException("The destination has user data after the verified closing barrier or its tail changed.");
+        }
+        finally { await consumer.Close(); }
+    }
+
     private async Task<JournalPosition> ScanAsync(string stream, Guid expectedIncarnation, PublicationEvent? publication,
         long? lastOffset, Guid? barrier, CancellationToken cancellationToken,
         IReadOnlyDictionary<long, byte[]>? prefix = null)

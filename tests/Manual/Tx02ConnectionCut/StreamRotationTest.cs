@@ -15,7 +15,7 @@ using SmsGateway.Infrastructure;
 internal static class StreamRotationTest
 {
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
-        int? replayAllowance, bool tx14 = false, bool verifyDestination = false)
+        int? replayAllowance, bool tx14 = false, bool verifyDestination = false, bool dirtyTail = false)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -193,6 +193,10 @@ internal static class StreamRotationTest
                             throw new InvalidOperationException("Ordinary rotation bypassed TX14.");
                         }
                         catch (SqlException error) when (error.Number == 51064) { }
+                        try { await SwitchAsync(); throw new InvalidOperationException("A writable destination was accepted."); }
+                        catch (InvalidOperationException error) when (error.Message.Contains("must be read-only", StringComparison.Ordinal)) { }
+                        await RequirePausedAsync();
+                        await newOwner.SealDestinationAsync();
                         using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
                         {
                             try { await SwitchAsync(limit.Token); throw new InvalidOperationException("Missing history was accepted."); }
@@ -296,6 +300,19 @@ internal static class StreamRotationTest
                         capacity.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
                         capacity.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset;
                         await capacity.ExecuteNonQueryAsync();
+                        if (dirtyTail)
+                        {
+                            // Simulate an out-of-band write by the privileged import operator.
+                            await PublishFixtureAsync(Encoding.UTF8.GetBytes(eventBeforeTransfer.Envelope));
+                            try { await SwitchAsync(); throw new InvalidOperationException("Cutover accepted a post-barrier append."); }
+                            catch (InvalidDataException error) when (error.Message.Contains("after the verified closing barrier", StringComparison.Ordinal)) { }
+                            await RequirePausedAsync();
+                            if (await RequireCommittedEffectAsync() != firstEffect
+                                || await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)initialPosition.Offset)
+                                throw new InvalidOperationException("The refused cutover changed checkpoints or durable effects.");
+                            Console.WriteLine("TX14_POST_BARRIER_APPEND_REJECTED_ADMISSION_REMAINED_PAUSED");
+                            return;
+                        }
                         await SwitchAsync();
                         var fresh = await AdmitAsync("new");
                         if (fresh.SubmissionId is null || fresh.IsReplay)
