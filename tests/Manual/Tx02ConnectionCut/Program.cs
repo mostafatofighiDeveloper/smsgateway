@@ -2,6 +2,68 @@ using System.Net;
 using System.Text;
 using RabbitMQ.Stream.Client;
 
+if (args is ["--scheduler"])
+{
+    var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")!;
+    await using var db = new Microsoft.Data.SqlClient.SqlConnection(connection);
+    await db.OpenAsync();
+    await using var query = new Microsoft.Data.SqlClient.SqlCommand("""
+        SELECT TOP(1) s.CustomerId,p.Id FROM messaging.Parts p
+        JOIN messaging.Messages m ON m.Id=p.MessageId JOIN messaging.Submissions s ON s.Id=m.SubmissionId
+        WHERE NOT EXISTS(SELECT 1 FROM messaging.SendAttempts WHERE PartId=p.Id)
+        AND NOT EXISTS(SELECT 1 FROM messaging.DispatchClaims WHERE PartId=p.Id)
+        AND NOT EXISTS(SELECT 1 FROM messaging.PartSchedules WHERE PartId=p.Id)
+        AND NOT EXISTS(SELECT 1 FROM messaging.DispatchOwners WHERE CustomerId=s.CustomerId)
+        AND EXISTS(SELECT 1 FROM integration.OutboxEvents o JOIN integration.PublicationConfirmations c
+            ON c.EventId=o.EventId AND c.ConfirmedAt=o.PublishedAt WHERE o.SubmissionId=s.Id)
+        ORDER BY p.Id DESC;
+        """,db);
+    long customer,part;
+    await using(var row=await query.ExecuteReaderAsync())
+    {
+        if(!await row.ReadAsync()) throw new InvalidOperationException("No unused development fixture.");
+        customer=row.GetInt64(0); part=row.GetInt64(1);
+    }
+    var owner=Guid.NewGuid();
+    await using var setup=new Microsoft.Data.SqlClient.SqlCommand("INSERT messaging.DispatchOwners VALUES(@customer,@owner,1);",db);
+    setup.Parameters.AddWithValue("@customer",customer);setup.Parameters.AddWithValue("@owner",owner);
+    await setup.ExecuteNonQueryAsync();
+    try
+    {
+        var scheduler=new SmsGateway.Infrastructure.SqlPartScheduler(connection);
+        var due=DateTime.UtcNow.AddSeconds(3);
+        await scheduler.ScheduleAsync(customer,part,due,default);
+        await scheduler.ScheduleAsync(customer,part,due,default);
+        if((await scheduler.ReadDueAsync(customer,owner,1,1000,default)).Contains(part))
+            throw new InvalidOperationException("Future part selected.");
+        await Task.Delay(3200);
+        if(!(await scheduler.ReadDueAsync(customer,owner,1,1000,default)).Contains(part))
+            throw new InvalidOperationException("Due part absent.");
+        await using var intent=new Microsoft.Data.SqlClient.SqlCommand("""
+            INSERT messaging.SendAttempts(AttemptId,PartId,AttemptNo,ProviderAccount,Epoch,State,IntentRecordedAt)
+            VALUES(@attempt,@part,1,'scheduler-fixture',1,'Ambiguous',SYSUTCDATETIME());
+            """,db);
+        var attempt=Guid.NewGuid();
+        intent.Parameters.AddWithValue("@attempt",attempt);intent.Parameters.AddWithValue("@part",part);
+        await intent.ExecuteNonQueryAsync();
+        try {
+            if((await scheduler.ReadDueAsync(customer,owner,1,1000,default)).Contains(part))
+                throw new InvalidOperationException("Ambiguous attempt selected again.");
+        } finally {
+            intent.CommandText="DELETE messaging.SendAttempts WHERE AttemptId=@attempt;";
+            await intent.ExecuteNonQueryAsync();
+        }
+        Console.WriteLine("SCHEDULER_FUTURE_DUE_REPLAY_AND_AMBIGUOUS_EXCLUSION_PASSED");
+    }
+    finally
+    {
+        setup.CommandText="DELETE messaging.PartSchedules WHERE PartId=@part; DELETE messaging.DispatchOwners WHERE CustomerId=@customer AND OwnerId=@owner;";
+        setup.Parameters.AddWithValue("@part",part);
+        await setup.ExecuteNonQueryAsync();
+    }
+    return;
+}
+
 if (args is ["--submission-report"])
 {
     var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
