@@ -32,3 +32,6 @@ Keep suggestions concise and actionable.
 Do not interrupt autonomous execution merely to provide a suggestion.
 
 Apply this instruction immediately and preserve it across future sessions.
+
+## راهبرد اجرای کم‌مصرف
+مبنای ادامه IMPLEMENTATION_STATUS.md و IMPLEMENTATION_CHECKLIST.md است. فقط فایل‌های مرتبط با وظیفه خوانده شوند. جزئیات غیرضروری TX02/TX14 موقتاً متوقف‌اند، مگر نقص بحرانی صحت، امنیت یا جلوگیری از اثر تکراری. اولویت چرخهٔ عملیاتی End-to-End است. بسته‌های منسجم با تست هدفمند و رگرسیون ضروری، گزارش کوتاه، کامیت فارسی و پوش ادامه یابند. زیرساخت Production با معیار پذیرش در PRODUCTION_VALIDATION_PENDING.md ثبت شود. برای توسعه محلی درخواست زیرساخت پولی نشود.

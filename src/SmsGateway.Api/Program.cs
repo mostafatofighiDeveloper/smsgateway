@@ -16,6 +16,7 @@ if (builder.Configuration.GetValue<bool>("Settlement:Enabled"))
 var app = builder.Build();
 app.MapDlrSimulator();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));
+app.MapGet("/api/v1/submissions/{submissionId:long}", SubmissionReportEndpoint.Handle);
 app.MapGet("/health/ready", () => Results.Problem(
     title: "Durable admission is not configured", statusCode: 503));
 app.MapPost("/api/v1/internal/admissions", AdmissionEndpoint.Handle)

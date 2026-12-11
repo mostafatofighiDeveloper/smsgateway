@@ -2,6 +2,30 @@ using System.Net;
 using System.Text;
 using RabbitMQ.Stream.Client;
 
+if (args is ["--submission-report"])
+{
+    var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
+        ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
+    await using var db = new Microsoft.Data.SqlClient.SqlConnection(connection);
+    await db.OpenAsync();
+    await using var query = new Microsoft.Data.SqlClient.SqlCommand("""
+        SELECT TOP (1) s.CustomerId, s.Id, COUNT_BIG(p.Id)
+        FROM messaging.Submissions s JOIN messaging.Messages m ON m.SubmissionId = s.Id
+        JOIN messaging.Parts p ON p.MessageId = m.Id
+        GROUP BY s.CustomerId, s.Id ORDER BY s.Id DESC;
+        """, db);
+    await using var row = await query.ExecuteReaderAsync();
+    if (!await row.ReadAsync()) throw new InvalidOperationException("No development admission fixture exists.");
+    var reports = new SmsGateway.Infrastructure.SqlSubmissionReport(connection);
+    var report = await reports.ReadAsync(row.GetInt64(0), row.GetInt64(1), default);
+    if (report is null || report.TotalParts != row.GetInt64(2)
+        || report.DeliveredParts + report.FailedParts + report.PendingDeliveryParts != report.TotalParts
+        || await reports.ReadAsync(long.MaxValue, row.GetInt64(1), default) is not null)
+        throw new InvalidOperationException("The report count or customer scope is invalid.");
+    Console.WriteLine("SUBMISSION_REPORT_SQL_COUNTS_AND_CROSS_CUSTOMER_REJECTION_PASSED");
+    return;
+}
+
 if (args is ["--sql-admission-routing"])
 {
     await AdmissionRoutingTest.RunAsync();
