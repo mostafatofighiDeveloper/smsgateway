@@ -1,0 +1,169 @@
+using System.Data;
+using Microsoft.Data.SqlClient;
+using SmsGateway.Application;
+using SmsGateway.Domain;
+using SmsGateway.Infrastructure;
+
+var connectionString = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
+    ?? throw new InvalidOperationException("Set TX02_SQL_CONNECTION to the development database.");
+if (!new SqlConnectionStringBuilder(connectionString).InitialCatalog.Equals("SmsGatewayDB", StringComparison.OrdinalIgnoreCase))
+    throw new InvalidOperationException("Only SmsGatewayDB development is allowed.");
+using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+var token = limit.Token;
+var owner = Guid.NewGuid();
+var code = "cancel-fixture-" + Guid.NewGuid().ToString("N");
+const string provider = "cancellation-simulator";
+var dispatch = new SqlSubmitResultStore(connectionString);
+var cancel = new SqlPartCancellation(connectionString);
+await using var sql = new SqlConnection(connectionString);
+await sql.OpenAsync(token);
+await using var seed = new SqlCommand("""
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    BEGIN TRAN;
+    INSERT customer.Tenants(Code, DisplayName) VALUES (@code, 'Cancellation test only');
+    DECLARE @tenant bigint = SCOPE_IDENTITY();
+    INSERT customer.Customers(TenantId, Code) VALUES (@tenant, @code);
+    DECLARE @customer bigint = SCOPE_IDENTITY();
+    INSERT customer.AdmissionCredit VALUES (@customer, 'IRR', 94);
+    INSERT messaging.DispatchOwners VALUES (@customer, @owner, 1);
+    DECLARE @now datetime2(3) = SYSUTCDATETIME(), @event uniqueidentifier = NEWID();
+    INSERT messaging.Submissions(CustomerId, ReceivedAt) VALUES (@customer, @now);
+    DECLARE @submission bigint = SCOPE_IDENTITY();
+    INSERT messaging.Messages(SubmissionId, Recipient) VALUES (@submission, '+12025550123');
+    DECLARE @message bigint = SCOPE_IDENTITY();
+    INSERT messaging.Parts(MessageId, Ordinal, Encoding, Payload)
+        SELECT @message, n, 0, 0x41 FROM (VALUES (1),(2),(3),(4),(5),(6)) v(n);
+    INSERT messaging.AdmissionReservations (SubmissionId, Currency, UnitPriceMinor, TotalMinor, PolicyVersionId)
+        VALUES (@submission, 'IRR', 1, 6, 1);
+    INSERT integration.OutboxEvents (EventId, SubmissionId, EventType, SchemaVersion, Payload, CreatedAt, PublishedAt)
+        VALUES (@event, @submission, 'AdmissionRecorded', 1, 0x7B7D, @now, @now);
+    INSERT integration.PublicationConfirmations VALUES (@event, NEWID(), 'cancel-fixture', 0, @now);
+    COMMIT;
+    SELECT @customer, @submission, Id FROM messaging.Parts WHERE MessageId = @message ORDER BY Ordinal;
+    """, sql);
+seed.Parameters.Add("@code", SqlDbType.VarChar, 64).Value = code;
+seed.Parameters.Add("@owner", SqlDbType.UniqueIdentifier).Value = owner;
+var attempts = new List<SendAttempt>();
+long customer = 0, submission = 0;
+await using (var rows = await seed.ExecuteReaderAsync(token))
+{
+    while (await rows.ReadAsync(token))
+    {
+        customer = rows.GetInt64(0);
+        submission = rows.GetInt64(1);
+        attempts.Add(new SendAttempt(Guid.NewGuid(), rows.GetInt64(2), 1, 1));
+    }
+}
+if (attempts.Count != 6) throw new InvalidOperationException("Incomplete SQL fixture.");
+
+SqlCommand CancelCommand(SqlConnection connection, SendAttempt attempt, Guid op, SqlTransaction? transaction = null)
+{
+    var command = new SqlCommand("messaging.CancelUnsentPart", connection, transaction) { CommandType = CommandType.StoredProcedure };
+    command.Parameters.Add("@Operation", SqlDbType.UniqueIdentifier).Value = op;
+    command.Parameters.Add("@Customer", SqlDbType.BigInt).Value = customer;
+    command.Parameters.Add("@Part", SqlDbType.BigInt).Value = attempt.PartId;
+    return command;
+}
+
+SqlCommand DispatchCommand(SqlConnection connection, SendAttempt attempt, bool record, SqlTransaction? transaction = null)
+{
+    var command = new SqlCommand("messaging.GuardDispatch", connection, transaction) { CommandType = CommandType.StoredProcedure };
+    command.Parameters.Add("@Attempt", SqlDbType.UniqueIdentifier).Value = attempt.Id;
+    command.Parameters.Add("@Part", SqlDbType.BigInt).Value = attempt.PartId;
+    command.Parameters.Add("@Number", SqlDbType.Int).Value = 1;
+    command.Parameters.Add("@ProviderId", SqlDbType.BigInt).Value = 1L;
+    command.Parameters.Add("@Provider", SqlDbType.VarChar, 128).Value = provider;
+    command.Parameters.Add("@Owner", SqlDbType.UniqueIdentifier).Value = owner;
+    command.Parameters.Add("@Epoch", SqlDbType.BigInt).Value = 1L;
+    command.Parameters.Add("@RecordIntent", SqlDbType.Bit).Value = record;
+    return command;
+}
+
+async Task RaceAsync(int index, bool cancellationFirst, bool intent, bool blockedCancellation)
+{
+    var attempt = attempts[index];
+    if (intent) await dispatch.ClaimAsync(attempt, 1, provider, owner, token);
+    var op = Guid.NewGuid();
+    await using var follower = new SqlConnection(connectionString);
+    await follower.OpenAsync(token);
+    await using var transaction = (SqlTransaction)await sql.BeginTransactionAsync(token);
+    await using var first = cancellationFirst
+        ? CancelCommand(sql, attempt, op, transaction)
+        : DispatchCommand(sql, attempt, intent, transaction);
+    var result = await first.ExecuteScalarAsync(token);
+    if (cancellationFirst ? result is not (byte)0 : result is not true)
+        throw new InvalidOperationException("First transaction did not acquire the intended state.");
+    await using var second = cancellationFirst
+        ? DispatchCommand(follower, attempt, intent)
+        : CancelCommand(follower, attempt, op);
+    var pending = second.ExecuteScalarAsync(token);
+    await using var check = new SqlCommand("""
+        SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = @follower AND blocking_session_id = @@SPID;
+        """, sql, transaction);
+    check.Parameters.Add("@follower", SqlDbType.Int).Value = follower.ServerProcessId;
+    var observed = false;
+    for (var poll = 0; poll < 60 && !pending.IsCompleted; poll++)
+    {
+        if (await check.ExecuteScalarAsync(token) is 1) { observed = true; break; }
+        await Task.Delay(25, token);
+    }
+    if (!observed) throw new InvalidOperationException("SQL did not observe the competing request blocked by the winner.");
+    await transaction.CommitAsync(token);
+    if (cancellationFirst) await RejectAsync(51086, () => pending);
+    else if (await pending is not byte outcome || outcome != (blockedCancellation ? 1 : 0))
+        throw new InvalidOperationException("Unexpected cancellation outcome after the dispatch transaction.");
+    var replay = await cancel.CancelAsync(customer, attempt.PartId, op, token);
+    if (!replay.IsReplay || replay.Outcome != (blockedCancellation
+        ? PartCancellationOutcome.CannotProveUnsent : PartCancellationOutcome.Cancelled))
+        throw new InvalidOperationException("Cancellation replay changed its outcome.");
+    if (!blockedCancellation && (await cancel.CancelAsync(customer, attempt.PartId, Guid.NewGuid(), token)).Outcome
+        != PartCancellationOutcome.AlreadyCancelled)
+        throw new InvalidOperationException("A fresh operation released the same part twice.");
+    await RejectAsync(51088, () => cancel.CancelAsync(customer, attempts[5].PartId, op, token));
+}
+
+await RaceAsync(0, cancellationFirst: true, intent: false, blockedCancellation: false);
+await RaceAsync(1, cancellationFirst: false, intent: false, blockedCancellation: false);
+await RaceAsync(2, cancellationFirst: true, intent: true, blockedCancellation: false);
+await RaceAsync(3, cancellationFirst: false, intent: true, blockedCancellation: true);
+await dispatch.RecordResultAsync(attempts[3].Id, new SubmitResult(Guid.NewGuid(), AttemptState.Ambiguous,
+    null, "simulation-timeout"u8.ToArray()), token);
+if ((await cancel.CancelAsync(customer, attempts[3].PartId, Guid.NewGuid(), token)).Outcome
+    != PartCancellationOutcome.CannotProveUnsent)
+    throw new InvalidOperationException("Ambiguous attempt allowed release.");
+
+foreach (var index in new[] { 4, 5 })
+{
+    var attempt = attempts[index];
+    await dispatch.ClaimAsync(attempt, 1, provider, owner, token);
+    await dispatch.RecordIntentAsync(attempt, 1, provider, owner, token);
+    var accepted = index == 5;
+    await dispatch.RecordResultAsync(attempt.Id, new SubmitResult(Guid.NewGuid(),
+        accepted ? AttemptState.Accepted : AttemptState.DefinitiveRejected,
+        accepted ? code : null, "simulation-result"u8.ToArray()), token);
+    if ((await cancel.CancelAsync(customer, attempt.PartId, Guid.NewGuid(), token)).Outcome !=
+        (accepted ? PartCancellationOutcome.CannotProveUnsent : PartCancellationOutcome.Cancelled))
+        throw new InvalidOperationException("TX10 did not distinguish accepted and definitive rejection.");
+}
+await RejectAsync(51087, () => cancel.CancelAsync(long.MaxValue, attempts[0].PartId, Guid.NewGuid(), token));
+await using var verify = new SqlCommand("""
+    SELECT (SELECT COUNT(*) FROM customer.AdmissionReleasePostings WHERE SubmissionId = @submission),
+           (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId = @customer),
+           (SELECT SUM(AmountMinor) FROM customer.AdmissionReleaseLedger WHERE SubmissionId = @submission),
+           (SELECT COUNT(*) FROM customer.AdmissionReleaseLedger WHERE SubmissionId = @submission);
+    """, sql);
+verify.Parameters.Add("@submission", SqlDbType.BigInt).Value = submission;
+verify.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
+await using var proof = await verify.ExecuteReaderAsync(token);
+if (!await proof.ReadAsync(token) || proof.GetInt32(0) != 4 || proof.GetInt64(1) != 98
+    || proof.GetInt64(2) != 0 || proof.GetInt32(3) != 8)
+    throw new InvalidOperationException("TX10 release count, balance, or ledger mismatch.");
+Console.WriteLine("TX12_FOUR_SQL_RACES_VERIFIED_TX10_FOUR_UNIQUE_BALANCED_RELEASES_AVAILABLE_98");
+
+static async Task RejectAsync(int number, Func<Task> run)
+{
+    try { await run(); }
+    catch (SqlException error) when (error.Number == number) { return; }
+    throw new InvalidOperationException($"Expected SQL rejection {number}.");
+}

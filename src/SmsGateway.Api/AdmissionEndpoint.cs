@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
@@ -14,14 +13,7 @@ internal static class AdmissionEndpoint
         HttpContext context, AdmissionRequest request, IConfiguration configuration, CancellationToken cancellationToken)
     {
         var client = configuration.GetSection("Admission:TrustedClient");
-        var expectedHash = client["Sha256"];
-        var expiresAt = client.GetValue<DateTimeOffset?>("ExpiresAt");
-        var token = context.Request.Headers.Authorization.ToString();
-        if (!context.Request.IsHttps || expiresAt is null || expiresAt <= DateTimeOffset.UtcNow
-            || expectedHash is null || !Regex.IsMatch(expectedHash, @"\A[a-fA-F0-9]{64}\z")
-            || !token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) || token.Length != 71
-            || !CryptographicOperations.FixedTimeEquals(
-                SHA256.HashData(Encoding.UTF8.GetBytes(token[7..])), Convert.FromHexString(expectedHash)))
+        if (!TrustedClientAuthentication.IsAuthorized(context, client))
             return Results.Unauthorized();
 
         var key = context.Request.Headers["Idempotency-Key"].ToString();

@@ -49,8 +49,11 @@ public sealed class DispatchClaims : Migration
                 COMMIT;
             END;
             """);
-        migrationBuilder.Sql("""
-            CREATE PROCEDURE messaging.GuardDispatch
+        migrationBuilder.Sql(GuardDispatchDefinition);
+    }
+
+    internal const string GuardDispatchDefinition = """
+            CREATE OR ALTER PROCEDURE messaging.GuardDispatch
                 @Attempt uniqueidentifier, @Part bigint, @Number int, @ProviderId bigint, @Provider varchar(128),
                 @Owner uniqueidentifier, @Epoch bigint, @RecordIntent bit
             AS
@@ -132,8 +135,7 @@ public sealed class DispatchClaims : Migration
                 COMMIT;
                 SELECT CAST(1 AS bit);
             END;
-            """);
-    }
+            """;
 
     protected override void Down(MigrationBuilder migrationBuilder) => migrationBuilder.Sql("""
         DROP PROCEDURE messaging.GuardDispatch;
