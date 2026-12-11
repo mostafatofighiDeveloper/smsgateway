@@ -11,7 +11,10 @@ public enum PublisherHandoffState
 }
 
 public sealed record PublisherHandoff(Guid ScopeId, string VirtualHost, string Stream, PublisherHandoffState State);
-public sealed record ActiveStreamPublisher(Guid ScopeId, string VirtualHost, string Stream, Guid Incarnation, long Generation);
+public sealed record ActiveStreamPublisher(Guid ScopeId, string VirtualHost, string Stream, Guid Incarnation, long Generation)
+{
+    internal long? CutoverBarrierOffset { get; init; }
+}
 
 public sealed class SqlStreamPublisherAuthorityStore(string connectionString)
 {
@@ -20,9 +23,12 @@ public sealed class SqlStreamPublisherAuthorityStore(string connectionString)
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(token);
         await using var command = new SqlCommand("""
-            SELECT authority.ScopeId, authority.VirtualHost, authority.StreamName, stream.Incarnation, authority.Generation
+            SELECT authority.ScopeId, authority.VirtualHost, authority.StreamName, stream.Incarnation, authority.Generation,
+                cutover.ConfirmedOffset + 1
             FROM integration.StreamPublisherAuthorities AS authority WITH (HOLDLOCK)
             JOIN integration.StreamIncarnations AS stream WITH (HOLDLOCK) ON stream.ProducerName = authority.ProducerName
+            LEFT JOIN integration.StorageCutoverPublisherGrants AS cutover WITH (HOLDLOCK)
+                ON cutover.DestinationIncarnation = stream.Incarnation AND cutover.PublishingEnabledAt IS NOT NULL
             WHERE authority.ProducerName = @ProducerName
               AND NOT EXISTS (
                   SELECT 1 FROM integration.StreamPublisherHandoffs AS handoff WITH (HOLDLOCK)
@@ -33,6 +39,7 @@ public sealed class SqlStreamPublisherAuthorityStore(string connectionString)
         await using var row = await command.ExecuteReaderAsync(token);
         return await row.ReadAsync(token)
             ? new ActiveStreamPublisher(row.GetGuid(0), row.GetString(1), row.GetString(2), row.GetGuid(3), row.GetInt64(4))
+              { CutoverBarrierOffset = row.IsDBNull(5) ? null : row.GetInt64(5) }
             : null;
     }
 

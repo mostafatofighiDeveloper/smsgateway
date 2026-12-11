@@ -62,3 +62,13 @@ Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد 
 - حالت‌های `--tx14-dirty-tail` و `--sql-stream-rotation` با همان فرمان موفق شدند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
 
 آزمون به اتصال HTTP درخواست مدیریتی محدود بود. انتشار اولین Outbox پس از cutover، راه‌اندازی دوبارهٔ RabbitMQ و خرابی چندمیزبانه پوشش این آزمون نبودند.
+
+## اولین Outbox پس از cutover
+
+پیش از اصلاح، RabbitMQ نشر اول مقصد را تأیید کرد، ولی بازپخش در بازیابی offset با خطای شکاف متوقف شد. جست‌وجوی TX02 اکنون نشانگر انتهای تاریخچهٔ منتقل‌شده را از مدرک تکمیل cutover همان incarnation در SQL می‌گیرد. تا آن نشانگر، موقعیت‌ها باید متوالی باشند. پس از آن، اشتراک بدون فیلتر RabbitMQ می‌تواند بین دسته‌های کاربر از موقعیت‌های داخلی tracking عبور کند. بازیابی همچنان باید خود رویداد را با بایت‌های یکسان، فقط یک بار و پیش از نشانگر تأییدشدهٔ همان تلاش مشاهده کند. مسیرهای عادی شرط پیوستگی قبلی را حفظ می‌کنند. [دادهٔ ثبت offset در RabbitMQ](https://www.rabbitmq.com/docs/streams)
+
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-destination` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای اجرا شد. پراکسی TCP، پاسخ تأیید نخستین انتشار مقصد را قطع کرد. رویداد در RabbitMQ در offset ۵ و با شناسهٔ انتشار ۱ وجود داشت و SQL هنوز Outbox را معوق می‌دید. بین نشانگر بسته‌شدن در offset ۲ و رویداد، دو موقعیت داخلی watermark وجود داشت.
+- اجرای دوباره، همان offset ۵ را در SQL ثبت کرد. شمارش مستقل تا نشانگر آزمون، یک نسخهٔ رویداد در RabbitMQ و یک مدرک انتشار در SQL نشان داد. Outbox از صف معوق خارج شد، شناسهٔ انتشار ۱ ماند و بازپخش دو واحد از بودجهٔ تلاش مصرف کرد.
+- اجرای دستی با `--shared-stream-offset`، `--sql-stream-rotation` و `--tx14-dirty-tail` رگرسیون موقعیت، گردش عادی و رد تاریخچهٔ آلوده را گذراند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
+
+آزمون به اولین انتشار مقصد در توسعه محدود بود. مصرف پیوستهٔ تاریخچه بعد از cutover، اثر tracking بر ظرفیت فیزیکی و آزمون خرابی چندمیزبانه باقی‌اند.

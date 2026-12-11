@@ -33,7 +33,7 @@ public sealed class RabbitConfirmedJournal(string producerName, StreamSystemConf
             await SendConfirmedAsync(system, authority.Stream, null, 1,
                 StreamEventPositionReader.EncodeLookupBarrier(barrier), cancellationToken);
             var position = await reader.ResolveThroughBarrierAsync(authority.Stream, authority.Incarnation,
-                publication, barrier, cancellationToken);
+                publication, barrier, authority.CutoverBarrierOffset, cancellationToken);
             if (await authorities.ReadActiveStreamAsync(producerName, cancellationToken) != authority)
                 throw new InvalidOperationException("Publisher authority changed before the journal position was resolved.");
             return position;

@@ -188,6 +188,8 @@ TX14 now requires a read-only destination before cutover and verifies the last R
 
 TX14 now commits a pending publisher grant with the paused destination route. A separate recovery transaction verifies that evidence before granting scoped RabbitMQ writes and resumes admission after broker readback. Development TCP resets before and after the broker PUT preserved the pause and replay reconciled the applied permission without resending the PUT.
 
+The first destination Outbox after TX14 cutover recovered at offset 5 after a TCP reset suppressed its RabbitMQ confirm. The unfiltered journal lookup crossed two tracking positions after the verified cutover barrier. Independent reads found one broker event and one SQL confirmation with the original publishing ID.
+
 Three provider simulators were published to D:. All three IIS sites passed local HTTP-to-RabbitMQ-to-SQL checks after their app pools received read access to the published files. See [the simulator report](PROVIDER_SIMULATOR_REPORT.md).
 
 The local HTTP submitter now exercised TX05/TX06 against all three IIS profiles. The same DLR transitioned from PendingCorrelation to Linked after TX06, with one durable effect after replay. See [the end-to-end report](IIS_DISPATCH_E2E_REPORT.md).

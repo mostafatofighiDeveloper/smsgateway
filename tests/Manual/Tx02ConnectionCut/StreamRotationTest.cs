@@ -372,6 +372,8 @@ internal static class StreamRotationTest
                         if (fresh.SubmissionId is null || fresh.IsReplay)
                             throw new InvalidOperationException("Verified destination did not reopen admission.");
                         Console.WriteLine("TX14_POST_APPLY_RESET_RECONCILED_WITHOUT_REGRANT_AND_ADMISSION_RESUMED");
+                        await Tx14FirstPublicationTest.RunAsync(connection, db, system, endpoint, next, nextIncarnation,
+                            newOwner.OriginalConfig, initialPosition.Offset + 1, PublishFixtureAsync, timeout);
 
                         async Task RequireGrantStateAsync(bool? completed, string expectedWrite)
                         {

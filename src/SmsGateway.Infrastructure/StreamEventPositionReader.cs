@@ -18,10 +18,15 @@ public sealed class StreamEventPositionReader(StreamSystem system)
     }
 
     public Task<JournalPosition> ResolveThroughBarrierAsync(string stream, Guid expectedIncarnation,
-        PublicationEvent publication, Guid barrier, CancellationToken token)
+        PublicationEvent publication, Guid barrier, CancellationToken token) =>
+        ResolveThroughBarrierAsync(stream, expectedIncarnation, publication, barrier, null, token);
+
+    internal Task<JournalPosition> ResolveThroughBarrierAsync(string stream, Guid expectedIncarnation,
+        PublicationEvent publication, Guid barrier, long? cutoverBarrierOffset, CancellationToken token)
     {
         ArgumentOutOfRangeException.ThrowIfEqual(barrier, Guid.Empty);
-        return ScanAsync(stream, expectedIncarnation, publication, null, barrier, token);
+        return ScanAsync(stream, expectedIncarnation, publication, null, barrier, token,
+            cutoverBarrierOffset: cutoverBarrierOffset);
     }
 
     public async Task VerifyIncarnationAsync(string stream, Guid expectedIncarnation, CancellationToken token)
@@ -63,7 +68,7 @@ public sealed class StreamEventPositionReader(StreamSystem system)
 
     private async Task<JournalPosition> ScanAsync(string stream, Guid expectedIncarnation, PublicationEvent? publication,
         long? lastOffset, Guid? barrier, CancellationToken cancellationToken,
-        IReadOnlyDictionary<long, byte[]>? prefix = null)
+        IReadOnlyDictionary<long, byte[]>? prefix = null, long? cutoverBarrierOffset = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(stream);
         var marker = EncodeIncarnationMarker(expectedIncarnation);
@@ -82,24 +87,28 @@ public sealed class StreamEventPositionReader(StreamSystem system)
 
                 try
                 {
-                    if (context.Offset != next)
+                    // The unfiltered broker subscription omits tracking chunks. A completed TX14
+                    // destination can jump between user chunks only beyond its verified seal.
+                    if (context.Offset != next && !(cutoverBarrierOffset is long seal && next > (ulong)seal
+                        && context.Offset > next && context.Offset == context.ChunkId))
                         throw new InvalidDataException("A journal offset in the requested window is missing.");
-                    if (next >= 10_000)
+                    var offset = context.Offset;
+                    if (offset >= 10_000)
                         throw new InvalidDataException("The lookup exceeded the 10,000 offset limit.");
+                    next = offset + 1;
 
                     var bytes = message.Data.Contents;
-                    if (next == 0)
+                    if (offset == 0)
                     {
                         if (!bytes.ToArray().AsSpan().SequenceEqual(marker))
                             throw new InvalidDataException("The journal stream incarnation does not match.");
                         if (publication is null && prefix is null)
                             result.TrySetResult(0);
-                        next++;
                         return Task.CompletedTask;
                     }
                     if (prefix is not null)
                     {
-                        if (prefix.TryGetValue((long)next, out var expected))
+                        if (prefix.TryGetValue((long)offset, out var expected))
                         {
                             if (!bytes.ToArray().AsSpan().SequenceEqual(expected))
                                 throw new InvalidDataException("Stream payload differs from the confirmed SQL publication.");
@@ -111,18 +120,20 @@ public sealed class StreamEventPositionReader(StreamSystem system)
                                 || markerId.ValueKind != JsonValueKind.String || !markerId.TryGetGuid(out _))
                                 throw new InvalidDataException("Unexpected event or missing barrier in the verified stream prefix.");
                         }
-                        if (next == (ulong?)lastOffset) result.TrySetResult((long)next);
-                        next++;
+                        if (offset == (ulong?)lastOffset) result.TrySetResult((long)offset);
                         return Task.CompletedTask;
                     }
                     using var envelope = JsonDocument.Parse(bytes);
-                    if (envelope.RootElement.TryGetProperty("tx02LookupBarrier", out var barrierProperty)
+                    var isBarrier = envelope.RootElement.TryGetProperty("tx02LookupBarrier", out var barrierProperty)
                         && barrierProperty.ValueKind == JsonValueKind.String
-                        && barrierProperty.TryGetGuid(out var barrierId))
+                        && barrierProperty.TryGetGuid(out _);
+                    if (offset == (ulong?)cutoverBarrierOffset && (!isBarrier
+                        || !bytes.ToArray().AsSpan().SequenceEqual(EncodeLookupBarrier(barrierProperty.GetGuid()))))
+                        throw new InvalidDataException("The verified cutover closing barrier is missing.");
+                    if (isBarrier)
                     {
-                        if (barrierId == barrier || context.Offset == (ulong?)lastOffset)
+                        if (barrierProperty.GetGuid() == barrier || offset == (ulong?)lastOffset)
                             Complete();
-                        next++;
                         return Task.CompletedTask;
                     }
                     if (!envelope.RootElement.TryGetProperty("eventId", out var id)
@@ -131,16 +142,17 @@ public sealed class StreamEventPositionReader(StreamSystem system)
 
                     if (eventId == publication!.EventId)
                     {
+                        if (cutoverBarrierOffset is long closingOffset && offset <= (ulong)closingOffset)
+                            throw new InvalidDataException("The new publication was found inside the imported TX14 history.");
                         if (!bytes.ToArray().AsSpan().SequenceEqual(target))
                             throw new InvalidDataException("The journal contains conflicting content for this event.");
                         if (match is not null)
                             throw new InvalidDataException("The journal contains this event more than once in the window.");
-                        match = checked((long)context.Offset);
+                        match = checked((long)offset);
                     }
 
-                    if (context.Offset == (ulong?)lastOffset)
+                    if (offset == (ulong?)lastOffset)
                         Complete();
-                    next++;
                 }
                 catch (Exception error) when (error is JsonException or InvalidDataException or InvalidOperationException)
                 {
