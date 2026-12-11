@@ -1,5 +1,9 @@
 using System.Data;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using RabbitMQ.Stream.Client;
 
@@ -9,7 +13,8 @@ public sealed record StorageByteBudgetSettings(string Producer, Guid Incarnation
     long LimitBytes, long MinDiskFreeBytes, int SlotBytes, int MaxAgeSeconds);
 
 /// <summary>Samples the local, single-node Stream files for an explicitly enrolled TX14 destination.</summary>
-public sealed class StorageByteMonitor(string connectionString, StorageByteBudgetSettings settings, StreamSystemConfig config)
+public sealed class StorageByteMonitor(string connectionString, StorageByteBudgetSettings settings, StreamSystemConfig config,
+    HttpClient? management = null)
 {
     public Task RefreshAsync(CancellationToken token) => RefreshAsync(null, token);
 
@@ -49,6 +54,30 @@ public sealed class StorageByteMonitor(string connectionString, StorageByteBudge
         register.Parameters.Add("@slot", SqlDbType.Int).Value = settings.SlotBytes;
         register.Parameters.Add("@age", SqlDbType.Int).Value = settings.MaxAgeSeconds;
         var started = (DateTime)(await register.ExecuteScalarAsync(token))!;
+        await using var invalidate = new SqlCommand(
+            "UPDATE integration.StreamByteBudgets SET ObservedAt = NULL WHERE Incarnation = @incarnation;", db);
+        invalidate.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
+        await invalidate.ExecuteNonQueryAsync(token);
+        using var fallback = management is null ? new HttpClient { BaseAddress = new Uri("http://127.0.0.1:15672/") } : null;
+        var client = management ?? fallback!;
+        if (management is null)
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
+                Convert.ToBase64String(Encoding.UTF8.GetBytes($"{config.UserName}:{config.Password}")));
+        using var response = await client.GetAsync(
+            $"api/queues/{Uri.EscapeDataString(authority.VirtualHost)}/{Uri.EscapeDataString(authority.Stream)}", token);
+        response.EnsureSuccessStatusCode();
+        var queue = await response.Content.ReadFromJsonAsync<JsonElement>(token);
+        var arguments = queue.GetProperty("arguments");
+        var policy = queue.GetProperty("effective_policy_definition");
+        if (queue.GetProperty("type").GetString() != "stream"
+            || Effective("max-age", "x-max-age") is not null
+            || Effective("max-length-bytes", "x-max-length-bytes") is not JsonElement limit
+            || !limit.TryGetInt64(out var retained) || retained < settings.LimitBytes)
+            throw new InvalidOperationException("The effective RabbitMQ retention cannot preserve the enrolled TX14 byte policy.");
+
+        JsonElement? Effective(string name, string argument) =>
+            policy.ValueKind == JsonValueKind.Object && policy.TryGetProperty(name, out var overridden) ? overridden
+            : arguments.TryGetProperty(argument, out var declared) ? declared : null;
 
         var broker = await StreamSystem.Create(config);
         try

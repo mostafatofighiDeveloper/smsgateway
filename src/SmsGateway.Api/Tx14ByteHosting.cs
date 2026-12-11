@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
 using RabbitMQ.Stream.Client;
 using SmsGateway.Infrastructure;
 
@@ -29,7 +31,14 @@ public static class Tx14ByteHosting
             Endpoints = [new IPEndPoint(IPAddress.Loopback, settings.GetValue("Port", 5552))],
             VirtualHost = Required("VirtualHost"), UserName = Required("User"), Password = Required("Password")
         };
-        services.AddHostedService(provider => new Tx14ByteMonitorWorker(new StorageByteMonitor(connection, policy, broker),
+        services.AddHttpClient("Tx14Retention", client =>
+        {
+            client.BaseAddress = new Uri("http://127.0.0.1:15672/");
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
+                Convert.ToBase64String(Encoding.UTF8.GetBytes($"{Required("ManagementUser")}:{Required("ManagementPassword")}")));
+        });
+        services.AddHostedService(provider => new Tx14ByteMonitorWorker(new StorageByteMonitor(connection, policy, broker,
+            provider.GetRequiredService<IHttpClientFactory>().CreateClient("Tx14Retention")),
             TimeSpan.FromSeconds(intervalSeconds), provider.GetRequiredService<ILogger<Tx14ByteMonitorWorker>>()));
         return services;
     }

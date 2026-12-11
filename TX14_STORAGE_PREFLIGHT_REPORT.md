@@ -148,3 +148,10 @@ TX14 پیش از ثبت مسیر مقصد، موقعیت پایان آخرین �
 
 محدودیت این مرحله، پایش تک‌گرهٔ محلی، سیاست ثبت‌شدهٔ صریح و بودجهٔ محافظه‌کارانه است. تنظیم LimitBytes باید با سیاست واقعی نگهداشت هماهنگ شود. پرشدن واقعی دیسک و استقرار چندمیزبانه آزمون نشده‌اند. پیکربندی Tx14Bytes شامل Enabled، ProducerName، Incarnation، StreamDataRoot، LimitBytes، MinDiskFreeBytes، SlotBytes، MaxAgeSeconds، IntervalSeconds و اعتبارنامهٔ محدود کارگزار است.
 dotnet build SmsGateway.slnx -c Release --no-restore با صفر خطا و هشدار، dotnet test SmsGateway.slnx -c Release --no-build با ۱۵ آزمون موفق و scripts/Test-Architecture.ps1 با شش گراف موفق اجرا شدند.
+
+## تطبیق نگهداشت واقعی
+StorageByteMonitor اکنون نوع Stream، max-length-bytes مؤثر و نبود max-age را از API مدیریتی RabbitMQ بررسی می‌کند. سیاست اعلام‌شدهٔ کارگزار باید حداقل LimitBytes ثبت‌شده در SQL را نگه دارد. پیش از بررسی، نمونهٔ قبلی نامعتبر می‌شود. در نتیجه خطای دسترسی، ناسازگاری و پاسخ ناقص تا دریافت نمونهٔ معتبر پذیرش تازه را متوقف نگه می‌دارند. میزبانی به ManagementUser و ManagementPassword در Tx14Bytes نیاز دارد.
+
+آزمون --tx14-byte-operational با حد واقعی Stream برابر ۱٬۰۴۸٬۵۷۶ بایت و سیاست مصنوعی SQL برابر ۲٬۰۹۷٬۱۵۲ بایت، ناسازگاری را رد کرد و درخواست تازه در SQL رد شد. پس از برگرداندن سیاست ثبت‌شده به حد قابل نگهداشت و نمونه‌گیری دوباره، پذیرش و بازیابی موفق شدند. سناریوی کهنگی، فشار شبیه‌سازی‌شده و بازپخش offset ۵ نیز موفق بود. تلاش اولیه برای تزریق policy مدیریتی در محیط حاضر در effective_policy_definition ظاهر نشد و به‌عنوان آزمون موفق محسوب نشد.
+
+dotnet build SmsGateway.slnx -c Release --no-restore با صفر خطا و هشدار، dotnet test SmsGateway.slnx -c Release --no-build با ۱۵ آزمون موفق و scripts/Test-Architecture.ps1 موفق بودند. آزمون تغییر پویای policy یا operator policy و فشار چندگره‌ای هنوز باقی است. کنترل فعلی مبتنی بر مشاهدهٔ دوره‌ای تنظیم مؤثر است.

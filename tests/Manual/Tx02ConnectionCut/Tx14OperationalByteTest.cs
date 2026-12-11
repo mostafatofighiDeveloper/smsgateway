@@ -1,4 +1,5 @@
 using System.Data;
+using System.Net.Http.Json;
 using System.Net;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
@@ -22,7 +23,10 @@ internal static class Tx14OperationalByteTest
         const int attempt = 4 * slot;
         const int age = 5;
         var settings = new StorageByteBudgetSettings(stream, incarnation, path, 1_048_576, floor, slot, age);
-        var monitor = new StorageByteMonitor(connection, settings, owner);
+        using var management = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:15672/") };
+        management.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic",
+            Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("guest:guest")));
+        var monitor = new StorageByteMonitor(connection, settings, owner, management);
         var inactive = new ServiceCollection().AddTx14ByteMonitor(new ConfigurationBuilder().Build());
         if (inactive.Any(item => item.ServiceType == typeof(IHostedService)))
             throw new InvalidOperationException("The byte monitor was registered without explicit activation.");
@@ -43,7 +47,9 @@ internal static class Tx14OperationalByteTest
             ["Tx14Bytes:Port"] = endpoint.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["Tx14Bytes:VirtualHost"] = owner.VirtualHost,
             ["Tx14Bytes:User"] = owner.UserName,
-            ["Tx14Bytes:Password"] = owner.Password
+            ["Tx14Bytes:Password"] = owner.Password,
+            ["Tx14Bytes:ManagementUser"] = "guest",
+            ["Tx14Bytes:ManagementPassword"] = "guest"
         });
         builder.Services.AddTx14ByteMonitor(builder.Configuration);
         using (var host = builder.Build())
@@ -55,6 +61,19 @@ internal static class Tx14OperationalByteTest
             await host.StopAsync(deadline.Token);
         }
 
+        await using var policy = new SqlCommand(
+            "UPDATE integration.StreamByteBudgets SET LimitBytes = @limit WHERE Incarnation = @incarnation;", db);
+        policy.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+        policy.Parameters.Add("@limit", SqlDbType.BigInt).Value = 2_097_152;
+        await policy.ExecuteNonQueryAsync();
+        var incompatible = new StorageByteMonitor(connection, settings with { LimitBytes = 2_097_152 }, owner, management);
+        try { await incompatible.RefreshAsync(default); throw new InvalidOperationException("Incompatible retention was accepted."); }
+        catch (InvalidOperationException error) when (error.Message.Contains("effective RabbitMQ retention")) { }
+        var mismatch = await admit("retention-mismatch", true, null);
+        if (mismatch.ErrorCode != "publication_route_unavailable") throw new InvalidOperationException("Retention mismatch reopened admission.");
+        policy.Parameters["@limit"].Value = settings.LimitBytes;
+        await policy.ExecuteNonQueryAsync();
+        await monitor.RefreshAsync(default);
         var pending = new SqlPendingOutbox(connection, stream);
         var store = new SqlPublicationStore(connection);
         var ids = new SqlPublishingIdStore(connection);
