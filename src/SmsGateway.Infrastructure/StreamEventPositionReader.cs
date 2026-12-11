@@ -27,8 +27,16 @@ public sealed class StreamEventPositionReader(StreamSystem system)
     public async Task VerifyIncarnationAsync(string stream, Guid expectedIncarnation, CancellationToken token)
         => await ScanAsync(stream, expectedIncarnation, null, null, null, token);
 
+    internal async Task VerifyPublicationPrefixAsync(string stream, Guid incarnation,
+        IReadOnlyDictionary<long, byte[]> publications, CancellationToken token)
+    {
+        var last = publications.Keys.Max();
+        await ScanAsync(stream, incarnation, null, last + 1, null, token, publications);
+    }
+
     private async Task<JournalPosition> ScanAsync(string stream, Guid expectedIncarnation, PublicationEvent? publication,
-        long? lastOffset, Guid? barrier, CancellationToken cancellationToken)
+        long? lastOffset, Guid? barrier, CancellationToken cancellationToken,
+        IReadOnlyDictionary<long, byte[]>? prefix = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(stream);
         var marker = EncodeIncarnationMarker(expectedIncarnation);
@@ -40,7 +48,7 @@ public sealed class StreamEventPositionReader(StreamSystem system)
         var consumer = await system.CreateRawConsumer(new RawConsumerConfig(stream)
         {
             OffsetSpec = new OffsetTypeOffset(0),
-            MessageHandler = (_, context, message) =>
+            MessageHandler = (consumerInstance, context, message) =>
             {
                 if (result.Task.IsCompleted)
                     return Task.CompletedTask;
@@ -57,8 +65,26 @@ public sealed class StreamEventPositionReader(StreamSystem system)
                     {
                         if (!bytes.ToArray().AsSpan().SequenceEqual(marker))
                             throw new InvalidDataException("The journal stream incarnation does not match.");
-                        if (publication is null)
+                        if (publication is null && prefix is null)
                             result.TrySetResult(0);
+                        next++;
+                        return Task.CompletedTask;
+                    }
+                    if (prefix is not null)
+                    {
+                        if (prefix.TryGetValue((long)next, out var expected))
+                        {
+                            if (!bytes.ToArray().AsSpan().SequenceEqual(expected))
+                                throw new InvalidDataException("Stream payload differs from the confirmed SQL publication.");
+                        }
+                        else
+                        {
+                            using var entry = JsonDocument.Parse(bytes);
+                            if (!entry.RootElement.TryGetProperty("tx02LookupBarrier", out var markerId)
+                                || markerId.ValueKind != JsonValueKind.String || !markerId.TryGetGuid(out _))
+                                throw new InvalidDataException("Unexpected event or missing barrier in the verified stream prefix.");
+                        }
+                        if (next == (ulong?)lastOffset) result.TrySetResult((long)next);
                         next++;
                         return Task.CompletedTask;
                     }

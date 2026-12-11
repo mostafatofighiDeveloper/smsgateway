@@ -10,7 +10,7 @@ using SmsGateway.Infrastructure;
 internal static class StreamRotationTest
 {
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
-        int? replayAllowance)
+        int? replayAllowance, bool tx14 = false)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -87,6 +87,10 @@ internal static class StreamRotationTest
                 var eventBeforeTransfer = await store.ReadPendingAsync(oldEvent, default)
                     ?? throw new InvalidOperationException("The old event is absent.");
                 var initialPosition = await oldJournal.AppendConfirmedAsync(eventBeforeTransfer, default);
+                var preflight = new StorageTransferPreflight(connection, oldOwner.BrokerHandoff);
+                if (tx14)
+                    await RejectPreflightAsync(() => preflight.CheckAsync(source, 1, initialPosition.Offset,
+                        oldOwner.ReplacementConfig, default), 51063);
                 try
                 {
                     await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
@@ -97,10 +101,21 @@ internal static class StreamRotationTest
                 // Recreate the control object to verify the pause is held in SQL rather than process memory.
                 rotation = new StreamRouteRotation(connection);
                 await rotation.PauseAsync(customer, source, default);
+                if (tx14)
+                {
+                    await using var headroom = new SqlCommand("""
+                        UPDATE integration.StreamRelayBudgets SET Capacity = 15 WHERE Incarnation = @incarnation;
+                        """, db);
+                    headroom.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = sourceIncarnation;
+                    await headroom.ExecuteNonQueryAsync();
+                }
                 var pausedReplay = await AdmitAsync("old");
                 if (!pausedReplay.IsReplay || pausedReplay.SubmissionId != old.SubmissionId)
                     throw new InvalidOperationException("Pausing admission changed the existing idempotency outcome.");
                 await RequirePausedAsync();
+                if (tx14)
+                    await RejectPreflightAsync(() => preflight.CheckAsync(source, 1, initialPosition.Offset,
+                        oldOwner.ReplacementConfig, default), 51061);
                 try
                 {
                     await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
@@ -116,6 +131,49 @@ internal static class StreamRotationTest
                 if (await oldPump.RunOnceAsync(1, default) != 1)
                     throw new InvalidOperationException("The original stream could not drain its event.");
                 await RequirePositionAsync(db, oldEvent, initialPosition);
+                if (tx14)
+                {
+                    await RejectPreflightAsync(() => preflight.CheckAsync(source, 1, initialPosition.Offset,
+                        oldOwner.ReplacementConfig, default));
+                    var original = await StreamSystem.Create(oldOwner.OriginalConfig);
+                    var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    try
+                    {
+                        await original.CreateRawProducer(new RawProducerConfig(source)
+                        {
+                            ConnectionClosedHandler = _ => { disconnected.TrySetResult(); return Task.CompletedTask; }
+                        });
+                        await oldOwner.TransferAsync(disconnected.Task, connection, source, reconcile: false);
+                    }
+                    finally { await original.Close(); }
+                    await RejectPreflightAsync(() => preflight.CheckAsync(source, 1, initialPosition.Offset + 1,
+                        oldOwner.ReplacementConfig, default));
+                    await using (var drift = new SqlCommand("""
+                        UPDATE integration.PublicationConfirmations SET StreamOffset = @offset WHERE EventId = @event;
+                        """, db))
+                    {
+                        drift.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = oldEvent;
+                        drift.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset + 1;
+                        await drift.ExecuteNonQueryAsync();
+                        try
+                        {
+                            await preflight.CheckAsync(source, 1, initialPosition.Offset + 1, oldOwner.ReplacementConfig, default);
+                            throw new InvalidOperationException("TX14 accepted divergent broker and SQL offsets.");
+                        }
+                        catch (InvalidDataException) { }
+                        finally
+                        {
+                            drift.Parameters["@offset"].Value = initialPosition.Offset;
+                            await drift.ExecuteNonQueryAsync();
+                        }
+                    }
+                    var evidence = await preflight.CheckAsync(source, 1, initialPosition.Offset, oldOwner.ReplacementConfig, default);
+                    if (evidence != new StorageTransferEvidence(sourceIncarnation, 2, 1, initialPosition.Offset, 1))
+                        throw new InvalidOperationException("Unexpected TX14 evidence.");
+                    await RequirePausedAsync();
+                    Console.WriteLine("TX14_ADMISSION_PAUSED_OLD_OWNER_FENCED_WATERMARK_MATCHED_NO_CUTOVER");
+                    return;
+                }
                 await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
                 try
                 {
@@ -169,6 +227,16 @@ internal static class StreamRotationTest
             cleanup.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
             await cleanup.ExecuteNonQueryAsync();
         }
+    }
+
+    private static async Task RejectPreflightAsync(Func<Task<StorageTransferEvidence>> check, int? number = null)
+    {
+        try { await check(); }
+        catch (SqlException error) when (error.Number == number) { return; }
+        catch (InvalidOperationException error) when (number is null &&
+            (error.Message == "A completed fenced handoff is required."
+              || error.Message == "The requested watermark differs from the SQL publication watermark.")) { return; }
+        throw new InvalidOperationException("TX14 preflight did not reject the unsafe state.");
     }
 
     private static async Task ProvisionSqlAsync(SqlConnection db, BrokerFenceFixture fixture,

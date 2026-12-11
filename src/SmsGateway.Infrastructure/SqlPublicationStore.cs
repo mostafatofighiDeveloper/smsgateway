@@ -6,7 +6,13 @@ namespace SmsGateway.Infrastructure;
 
 public sealed class SqlPublicationStore(string connectionString) : IPublicationStore
 {
-    public async Task<PublicationEvent?> ReadPendingAsync(Guid eventId, CancellationToken cancellationToken)
+    public Task<PublicationEvent?> ReadPendingAsync(Guid eventId, CancellationToken cancellationToken) =>
+        ReadAsync(eventId, published: false, cancellationToken);
+
+    internal Task<PublicationEvent?> ReadConfirmedAsync(Guid eventId, CancellationToken cancellationToken) =>
+        ReadAsync(eventId, published: true, cancellationToken);
+
+    private async Task<PublicationEvent?> ReadAsync(Guid eventId, bool published, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT o.EventType, o.SchemaVersion,
@@ -24,12 +30,14 @@ public sealed class SqlPublicationStore(string connectionString) : IPublicationS
             FROM integration.OutboxEvents o
             JOIN messaging.Submissions s ON s.Id = o.SubmissionId
             JOIN messaging.AdmissionReservations r ON r.SubmissionId = s.Id
-            WHERE o.EventId = @EventId AND o.PublishedAt IS NULL AND o.EventType = 'AdmissionRecorded';
+            WHERE o.EventId = @EventId AND o.EventType = 'AdmissionRecorded'
+                AND ((@Published = 0 AND o.PublishedAt IS NULL) OR (@Published = 1 AND o.PublishedAt IS NOT NULL));
             """;
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.Add("@EventId", SqlDbType.UniqueIdentifier).Value = eventId;
+        command.Parameters.Add("@Published", SqlDbType.Bit).Value = published;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new PublicationEvent(eventId, reader.GetString(0), reader.GetInt32(1), reader.GetString(2))

@@ -39,6 +39,7 @@ internal sealed class BrokerFenceFixture : IAsyncDisposable
 
     public StreamSystemConfig OriginalConfig { get; }
     public StreamSystemConfig ReplacementConfig { get; }
+    public RabbitMqPublisherHandoff BrokerHandoff => new(management);
 
     public async Task ProvisionAsync()
     {

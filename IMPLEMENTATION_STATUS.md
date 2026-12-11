@@ -176,6 +176,8 @@ TX04/TX05 now guard the claim and send intent with customer ownership, epoch, pu
 
 TX12 now shares the TX04/TX05 part lock and records cancellation outcomes by operation ID. TX10 restores credit and posts a balanced release only with durable proof of non-send. Four controlled SQL races passed. See [the cancellation report](TX12_TX10_CANCELLATION_REPORT.md).
 
+TX14 source preflight verified paused admission, live broker fencing and SQL-to-Stream publication watermark agreement on development. See [the TX14 report](TX14_STORAGE_PREFLIGHT_REPORT.md) for the remaining cutover gates.
+
 Three provider simulators were published to D:. All three IIS sites passed local HTTP-to-RabbitMQ-to-SQL checks after their app pools received read access to the published files. See [the simulator report](PROVIDER_SIMULATOR_REPORT.md).
 
 The local HTTP submitter now exercised TX05/TX06 against all three IIS profiles. The same DLR transitioned from PendingCorrelation to Linked after TX06, with one durable effect after replay. See [the end-to-end report](IIS_DISPATCH_E2E_REPORT.md).
