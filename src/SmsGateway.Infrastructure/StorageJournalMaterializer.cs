@@ -10,6 +10,8 @@ namespace SmsGateway.Infrastructure;
 public sealed record StorageMaterializationScope(string SourceProducer, long SourcePreviousGeneration,
     string DestinationProducer, Guid DestinationIncarnation, long DestinationGeneration, long ConfirmedOffset);
 
+public sealed record StorageContinuationScope(string Producer, Guid Incarnation, long Generation, long ConfirmedOffset);
+
 /// <summary>Materializes a bounded range of confirmed admissions for one journal incarnation.</summary>
 public sealed class StorageJournalMaterializer(string connectionString)
 {
@@ -42,6 +44,20 @@ public sealed class StorageJournalMaterializer(string connectionString)
     public Task<long> MaterializeBatchAsync(string producer, StreamSystemConfig config, long targetOffset,
         CancellationToken token) => MaterializeBatchAsync(producer, config, targetOffset, null, token);
 
+    public Task<long> ContinueBatchAsync(StorageContinuationScope scope, StreamSystemConfig config,
+        CancellationToken token) => ContinueBatchAsync(scope, config, null, token);
+
+    internal async Task<long> ContinueBatchAsync(StorageContinuationScope scope, StreamSystemConfig config,
+        Func<StreamSystem, Task>? afterCommit, CancellationToken token)
+    {
+        await using var producerLock = await new SqlPublishingIdStore(connectionString).AcquireProducerAsync(scope.Producer, token);
+        var authority = await ReadAuthorityAsync(scope.Producer, token);
+        if (authority.Incarnation != scope.Incarnation || authority.Generation != scope.Generation
+            || authority.CutoverBarrierOffset is not long seal || scope.ConfirmedOffset <= seal || scope.ConfirmedOffset >= 10_000)
+            throw new InvalidOperationException("Continuation requires a completed TX14 destination and a supported post-cutover ceiling.");
+        return await MaterializeAsync(scope.Producer, authority, config, scope.ConfirmedOffset, null, afterCommit, token, seal);
+    }
+
     internal async Task<long> MaterializeBatchAsync(string producer, StreamSystemConfig config, long targetOffset,
         Func<StreamSystem, Task>? afterCommit, CancellationToken token)
     {
@@ -57,8 +73,10 @@ public sealed class StorageJournalMaterializer(string connectionString)
 
     private async Task<long> MaterializeAsync(string producer, ActiveStreamPublisher authority, StreamSystemConfig config,
         long targetOffset, IReadOnlyDictionary<long, Guid>? confirmedOffsets, Func<StreamSystem, Task>? afterCommit,
-        CancellationToken token)
+        CancellationToken token, long? continuationSeal = null)
     {
+        if (authority.CutoverBarrierOffset is not null && continuationSeal is null)
+            throw new InvalidOperationException("Use scoped continuation after TX14 cutover.");
         if (config.VirtualHost != authority.VirtualHost
             || config.UserName != RabbitMqPublisherHandoff.OwnerUser(authority.ScopeId, authority.Generation))
             throw new InvalidOperationException("The journal credential does not match the SQL authority.");
@@ -81,12 +99,20 @@ public sealed class StorageJournalMaterializer(string connectionString)
             var brokerOffset = tracked is ulong offset ? checked((long)offset) : -1;
             if (brokerOffset > committed || targetOffset < committed)
                 throw new InvalidOperationException("The broker or requested offset disagrees with durable SQL progress.");
+            var start = brokerOffset + 1;
+            var end = start + Math.Min(targetOffset - start, 127);
+            if (continuationSeal is long seal)
+            {
+                if (brokerOffset < seal - 1)
+                    throw new InvalidOperationException("The broker checkpoint predates the imported TX14 history.");
+                var batch = await ReadDestinationBatchAsync(db, producer, authority, seal, brokerOffset, targetOffset, token);
+                confirmedOffsets = batch;
+                end = batch.Keys.Max();
+            }
             if (brokerOffset == targetOffset)
                 return committed;
 
-            var start = brokerOffset + 1;
-            var end = start + Math.Min(targetOffset - start, 127);
-            var effects = await ReadBatchAsync(broker, authority, start, end, confirmedOffsets, token);
+            var effects = await ReadBatchAsync(broker, authority, start, end, confirmedOffsets, continuationSeal, token);
             if (await ReadAuthorityAsync(producer, token) != authority)
                 throw new InvalidOperationException("The SQL journal authority changed during materialization.");
             await CommitAsync(db, authority.Incarnation, committed, end, effects, token);
@@ -107,12 +133,47 @@ public sealed class StorageJournalMaterializer(string connectionString)
         }
     }
 
+    private static async Task<Dictionary<long, Guid>> ReadDestinationBatchAsync(SqlConnection db, string producer,
+        ActiveStreamPublisher authority, long seal, long brokerOffset, long target, CancellationToken token)
+    {
+        // Put the requested ceiling first so an unsupported ceiling fails before processing any effects.
+        await using var command = new SqlCommand("""
+            SELECT TOP (129) c.StreamOffset, c.EventId
+            FROM integration.PublicationConfirmations c
+            JOIN integration.OutboxEvents o ON o.EventId = c.EventId AND o.PublishedAt = c.ConfirmedAt
+            JOIN integration.StreamRelayAssignments a ON a.EventId = c.EventId AND a.ProducerName = @producer
+            JOIN integration.StreamPublishingIds i ON i.EventId = c.EventId AND i.ProducerName = @producer
+            WHERE c.StreamIncarnation = @incarnation AND c.StreamPartition = @stream
+                AND o.EventType = 'AdmissionRecorded' AND c.StreamOffset > @seal
+                AND (c.StreamOffset = @target OR (c.StreamOffset > @broker AND c.StreamOffset < @target))
+            ORDER BY CASE WHEN c.StreamOffset = @target THEN 0 ELSE 1 END, c.StreamOffset;
+            """, db);
+        command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
+        command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
+        command.Parameters.Add("@stream", SqlDbType.NVarChar, 128).Value = authority.Stream;
+        command.Parameters.Add("@seal", SqlDbType.BigInt).Value = seal;
+        command.Parameters.Add("@broker", SqlDbType.BigInt).Value = brokerOffset;
+        command.Parameters.Add("@target", SqlDbType.BigInt).Value = target;
+        await using var rows = await command.ExecuteReaderAsync(token);
+        if (!await rows.ReadAsync(token) || rows.GetInt64(0) != target)
+            throw new InvalidOperationException("The ceiling has no confirmed publication for this TX14 destination.");
+        var lastEvent = rows.GetGuid(1);
+        var batch = new Dictionary<long, Guid>();
+        while (await rows.ReadAsync(token))
+            batch.Add(rows.GetInt64(0), rows.GetGuid(1));
+        if (batch.Count < 128)
+            batch.Add(target, lastEvent);
+        return batch;
+    }
+
     private async Task<HashSet<Guid>> ReadBatchAsync(StreamSystem broker, ActiveStreamPublisher authority,
-        long start, long end, IReadOnlyDictionary<long, Guid>? confirmedOffsets, CancellationToken token)
+        long start, long end, IReadOnlyDictionary<long, Guid>? confirmedOffsets, long? continuationSeal, CancellationToken token)
     {
         var result = new TaskCompletionSource<HashSet<Guid>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var effects = new HashSet<Guid>();
         var publications = new SqlPublicationStore(connectionString);
+        var expected = new Queue<long>((confirmedOffsets?.Keys ?? Enumerable.Empty<long>())
+            .Where(offset => offset >= start && offset <= end).Order());
         var next = start;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
         limit.CancelAfter(TimeSpan.FromSeconds(15));
@@ -125,9 +186,13 @@ public sealed class StorageJournalMaterializer(string connectionString)
                     return;
                 try
                 {
-                    if (context.Offset != (ulong)next)
+                    if (context.Offset != (ulong)next
+                        && !StreamEventPositionReader.IsTrackingGap(context, (ulong)next, continuationSeal))
                         throw new InvalidDataException("A journal offset required for materialization is missing.");
-                    if (next != 0)
+                    var offset = checked((long)context.Offset);
+                    if (offset > end || (expected.TryPeek(out var required) && required < offset))
+                        throw new InvalidDataException("A confirmed event was skipped before the materialization ceiling.");
+                    if (offset != 0)
                     {
                         using var envelope = JsonDocument.Parse(message.Data.Contents);
                         var entry = envelope.RootElement;
@@ -136,31 +201,36 @@ public sealed class StorageJournalMaterializer(string connectionString)
                             throw new InvalidDataException("A journal entry must be an object.");
                         if (entry.TryGetProperty("tx02LookupBarrier", out var barrier))
                         {
-                            if (confirmedOffsets?.ContainsKey(next) == true
+                            if (confirmedOffsets?.ContainsKey(offset) == true
                                 || barrier.ValueKind != JsonValueKind.String || !barrier.TryGetGuid(out var barrierId)
                                 || !bytes.AsSpan().SequenceEqual(StreamEventPositionReader.EncodeLookupBarrier(barrierId)))
                                 throw new InvalidDataException("An invalid journal barrier cannot advance progress.");
                         }
                         else
                         {
+                            if (offset == continuationSeal)
+                                throw new InvalidDataException("The cutover closing barrier is missing.");
                             if (!entry.TryGetProperty("eventId", out var id)
                                 || id.ValueKind != JsonValueKind.String || !id.TryGetGuid(out var eventId))
                                 throw new InvalidDataException("The journal entry has no valid event ID.");
                             if (confirmedOffsets is not null &&
-                                (!confirmedOffsets.TryGetValue(next, out var expected) || expected != eventId))
+                                (!confirmedOffsets.TryGetValue(offset, out var expectedEvent) || expectedEvent != eventId))
                                 throw new InvalidDataException("The journal event does not match the transfer scope and offset.");
                             var publication = await publications.ReadConfirmedAsync(eventId, limit.Token);
                             if (publication is not { SchemaVersion: 1 }
                                 || !bytes.AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(publication.Envelope)))
                                 throw new InvalidDataException("The journal entry does not match a confirmed SQL admission.");
                             effects.Add(eventId);
+                            if (confirmedOffsets is not null)
+                                expected.Dequeue();
                         }
                     }
                     else if (!message.Data.Contents.ToArray().AsSpan().SequenceEqual(
                         StreamEventPositionReader.EncodeIncarnationMarker(authority.Incarnation)))
                         throw new InvalidDataException("The journal stream incarnation changed.");
 
-                    if (next++ == end)
+                    next = offset + 1;
+                    if (offset == end)
                         result.TrySetResult(effects);
                 }
                 catch (Exception error)

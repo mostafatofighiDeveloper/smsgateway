@@ -9,7 +9,7 @@ using SmsGateway.Infrastructure;
 
 internal static class Tx14FirstPublicationTest
 {
-    public static async Task RunAsync(string connection, SqlConnection db, StreamSystem observation, IPEndPoint endpoint,
+    public static async Task<(Guid EventId, long Offset)> RunAsync(string connection, SqlConnection db, StreamSystem observation, IPEndPoint endpoint,
         string destination, Guid incarnation, StreamSystemConfig owner, long importedBarrierOffset,
         Func<byte[], Task> appendProbe, TimeSpan timeout)
     {
@@ -75,6 +75,7 @@ internal static class Tx14FirstPublicationTest
             throw new InvalidOperationException("SQL did not confirm the single event at its original broker offset.");
         Console.WriteLine(FormattableString.Invariant(
             $"TX14_FIRST_OUTBOX_RECOVERED offset={originalOffset} tracking_gap={originalOffset - (ulong)importedBarrierOffset - 1} publishing_id=1 broker_copies=1 sql_confirmations=1 replay_slots=2"));
+        return (eventId, (long)originalOffset);
 
         async Task<int> ReadBudgetAsync()
         {

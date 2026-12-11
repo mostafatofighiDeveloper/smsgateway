@@ -89,8 +89,7 @@ public sealed class StreamEventPositionReader(StreamSystem system)
                 {
                     // The unfiltered broker subscription omits tracking chunks. A completed TX14
                     // destination can jump between user chunks only beyond its verified seal.
-                    if (context.Offset != next && !(cutoverBarrierOffset is long seal && next > (ulong)seal
-                        && context.Offset > next && context.Offset == context.ChunkId))
+                    if (context.Offset != next && !IsTrackingGap(context, next, cutoverBarrierOffset))
                         throw new InvalidDataException("A journal offset in the requested window is missing.");
                     var offset = context.Offset;
                     if (offset >= 10_000)
@@ -191,4 +190,8 @@ public sealed class StreamEventPositionReader(StreamSystem system)
 
     public static byte[] EncodeLookupBarrier(Guid barrier) =>
         JsonSerializer.SerializeToUtf8Bytes(new { tx02LookupBarrier = barrier });
+
+    internal static bool IsTrackingGap(MessageContext context, ulong next, long? cutoverBarrierOffset) =>
+        cutoverBarrierOffset is long seal && next > (ulong)seal
+        && context.Offset > next && context.Offset == context.ChunkId;
 }

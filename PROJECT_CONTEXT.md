@@ -38,3 +38,5 @@ TX14 now verifies the destination write fence and last user offset before changi
 The TX14 cutover now records a pending grant in SQL. The recovery operation verifies that commit, checks the broker's exact grant and resumes admission. Use ResumeDestinationPublishingAsync for an interrupted grant after SQL cutover.
 
 The first destination Outbox replay now resolves its original RabbitMQ offset across tracking positions beyond the committed TX14 barrier. Continuous consumer catch-up after cutover remains open.
+
+TX14 supports bounded, opt-in post-cutover catch-up to an explicitly configured confirmed ceiling. Development replay recovered broker tracking after a post-commit disconnect without duplicating the durable effect.

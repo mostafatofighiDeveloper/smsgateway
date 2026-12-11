@@ -372,8 +372,108 @@ internal static class StreamRotationTest
                         if (fresh.SubmissionId is null || fresh.IsReplay)
                             throw new InvalidOperationException("Verified destination did not reopen admission.");
                         Console.WriteLine("TX14_POST_APPLY_RESET_RECONCILED_WITHOUT_REGRANT_AND_ADMISSION_RESUMED");
-                        await Tx14FirstPublicationTest.RunAsync(connection, db, system, endpoint, next, nextIncarnation,
+                        var firstPublication = await Tx14FirstPublicationTest.RunAsync(connection, db, system, endpoint, next, nextIncarnation,
                             newOwner.OriginalConfig, initialPosition.Offset + 1, PublishFixtureAsync, timeout);
+                        await CheckContinuationAsync(firstPublication);
+
+                        async Task CheckContinuationAsync((Guid EventId, long Offset) first)
+                        {
+                            var scope = new StorageContinuationScope(next, nextIncarnation, 1, first.Offset);
+                            try
+                            {
+                                await materializer.ContinueBatchAsync(scope with { ConfirmedOffset = first.Offset - 1 },
+                                    newOwner.OriginalConfig, default);
+                                throw new InvalidOperationException("A tracking position was accepted as an SQL publication ceiling.");
+                            }
+                            catch (InvalidOperationException error) when (error.Message.Contains("ceiling has no confirmed publication", StringComparison.Ordinal)) { }
+
+                            // A tracking gap is safe only when SQL expects no user event inside it.
+                            await using (var drift = new SqlCommand("""
+                                UPDATE integration.PublicationConfirmations SET StreamOffset = @offset WHERE EventId = @event;
+                                """, db))
+                            {
+                                drift.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = first.EventId;
+                                drift.Parameters.Add("@offset", SqlDbType.BigInt).Value = first.Offset - 1;
+                                await drift.ExecuteNonQueryAsync();
+                                try
+                                {
+                                    await materializer.ContinueBatchAsync(scope with { ConfirmedOffset = first.Offset - 1 },
+                                        newOwner.OriginalConfig, default);
+                                    throw new InvalidOperationException("The consumer skipped a position claimed by SQL.");
+                                }
+                                catch (InvalidDataException error) when (error.Message.Contains("confirmed event was skipped", StringComparison.Ordinal)) { }
+                                finally
+                                {
+                                    drift.Parameters["@offset"].Value = first.Offset;
+                                    await drift.ExecuteNonQueryAsync();
+                                }
+                            }
+                            if (await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)initialPosition.Offset
+                                || await ReadEffectAsync(first.EventId, first.Offset - 1) is not null)
+                                throw new InvalidOperationException("A conflicting SQL position advanced materialization.");
+
+                            var cut = false;
+                            try
+                            {
+                                await materializer.ContinueBatchAsync(scope, newOwner.OriginalConfig, async broker =>
+                                {
+                                    await broker.Close();
+                                    cut = broker.IsClosed;
+                                    throw new IOException("Controlled post-cutover disconnect after SQL commit.");
+                                }, default);
+                                throw new InvalidOperationException("The consumer did not disconnect after commit.");
+                            }
+                            catch (IOException) when (cut) { }
+                            var originalEffect = await ReadEffectAsync(first.EventId, first.Offset);
+                            if (originalEffect is null
+                                || await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)initialPosition.Offset)
+                                throw new InvalidOperationException("The split SQL/RabbitMQ checkpoint was not observed.");
+
+                            await RunHostToCompletionAsync(first.Offset, nextIncarnation, continueAfterCutover: true);
+                            if (await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)first.Offset
+                                || await ReadEffectAsync(first.EventId, first.Offset) != originalEffect)
+                                throw new InvalidOperationException("Hosted recovery did not retain the original effect and advance tracking.");
+
+                            var pump = new OutboxPump(newPending, new PublishOutboxEvent(store, newJournal));
+                            var secondEvent = await PublishNextAsync("post-cutover-2");
+                            var laterEvent = await PublishNextAsync("post-cutover-3");
+                            await RunHostToCompletionAsync(secondEvent.Offset, nextIncarnation, continueAfterCutover: true);
+                            if (await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)secondEvent.Offset
+                                || await ReadEffectAsync(secondEvent.Id, secondEvent.Offset) is null
+                                || await ReadEffectAsync(laterEvent.Id, secondEvent.Offset) is not null)
+                                throw new InvalidOperationException("The continuation did not stop at its confirmed ceiling.");
+
+                            Console.WriteLine(FormattableString.Invariant(
+                                $"TX14_CONTINUATION_RECOVERED_ONCE first_offset={first.Offset} new_ceiling={secondEvent.Offset} later_pending={laterEvent.Offset}"));
+
+                            async Task<(Guid Id, long Offset)> PublishNextAsync(string key)
+                            {
+                                var admitted = await AdmitAsync(key);
+                                if (admitted.SubmissionId is null || admitted.IsReplay)
+                                    throw new InvalidOperationException("The continuation fixture could not admit a fresh event.");
+                                var id = (await newPending.ReadPendingIdsAsync(2, default)).Single();
+                                if (await pump.RunOnceAsync(1, default) != 1)
+                                    throw new InvalidOperationException("The continuation fixture did not publish its event.");
+                                await using var find = new SqlCommand("""
+                                    SELECT StreamOffset FROM integration.PublicationConfirmations WHERE EventId = @event;
+                                    """, db);
+                                find.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = id;
+                                return (id, (long)(await find.ExecuteScalarAsync())!);
+                            }
+
+                            async Task<DateTime?> ReadEffectAsync(Guid id, long at)
+                            {
+                                await using var check = new SqlCommand("""
+                                    SELECT m.MaterializedAt FROM integration.MaterializedAdmissions m
+                                    JOIN integration.StorageConsumerCheckpoints c ON c.Incarnation = @incarnation
+                                    WHERE m.EventId = @event AND c.CommittedOffset = @offset AND c.EffectsCommitted = 1;
+                                    """, db);
+                                check.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = id;
+                                check.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                                check.Parameters.Add("@offset", SqlDbType.BigInt).Value = at;
+                                return await check.ExecuteScalarAsync() as DateTime?;
+                            }
+                        }
 
                         async Task RequireGrantStateAsync(bool? completed, string expectedWrite)
                         {
@@ -397,7 +497,7 @@ internal static class StreamRotationTest
                             throw new InvalidOperationException("The management grant did not observe a transport reset.");
                         }
 
-                        IHost CreateHost(long ceiling, Guid incarnation)
+                        IHost CreateHost(long ceiling, Guid incarnation, bool continueAfterCutover = false)
                         {
                             var broker = newOwner.OriginalConfig;
                             var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
@@ -406,6 +506,7 @@ internal static class StreamRotationTest
                             {
                                 ["ConnectionStrings:SmsGateway"] = connection,
                                 ["Tx14:Enabled"] = "true",
+                                ["Tx14:ContinueAfterCutover"] = continueAfterCutover ? "true" : "false",
                                 ["Tx14:SourceProducer"] = source,
                                 ["Tx14:SourcePreviousGeneration"] = "1",
                                 ["Tx14:DestinationProducer"] = next,
@@ -422,9 +523,9 @@ internal static class StreamRotationTest
                             return builder.Build();
                         }
 
-                        async Task RunHostToCompletionAsync(long ceiling, Guid incarnation)
+                        async Task RunHostToCompletionAsync(long ceiling, Guid incarnation, bool continueAfterCutover = false)
                         {
-                            using var host = CreateHost(ceiling, incarnation);
+                            using var host = CreateHost(ceiling, incarnation, continueAfterCutover);
                             using var limit = new CancellationTokenSource(timeout);
                             await host.StartAsync(limit.Token);
                             var worker = host.Services.GetServices<IHostedService>().OfType<BackgroundService>().Single();

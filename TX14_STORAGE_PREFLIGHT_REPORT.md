@@ -72,3 +72,15 @@ Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد 
 - اجرای دستی با `--shared-stream-offset`، `--sql-stream-rotation` و `--tx14-dirty-tail` رگرسیون موقعیت، گردش عادی و رد تاریخچهٔ آلوده را گذراند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
 
 آزمون به اولین انتشار مقصد در توسعه محدود بود. مصرف پیوستهٔ تاریخچه بعد از cutover، اثر tracking بر ظرفیت فیزیکی و آزمون خرابی چندمیزبانه باقی‌اند.
+
+## ادامهٔ مصرف مقصد پس از cutover
+
+برای اجرای دسته‌ای مقصد، `Tx14:Enabled=true` و `Tx14:ContinueAfterCutover=true` را همراه با نام مالک، نسل، incarnation و `ConfirmedOffset` مقصد تنظیم کنید. در این حالت مدرک تکمیل cutover و تأیید انتشار دقیق سقف در SQL لازم‌اند. رویدادهای هر دسته با شناسه و offset تأییدشدهٔ همان مالک تطبیق داده می‌شوند. گذر از موقعیت‌های داخلی tracking فقط بین دسته‌های کاربر و پس از نشانگر cutover مجاز است. موقعیتی که SQL برای آن رویداد انتظار دارد قابل رد شدن نیست.
+
+تراکنش SQL همچنان اثر پذیرش و checkpoint را با هم ثبت می‌کند. watermark کارگزار پس از commit جلو می‌رود. کارگر حداکثر ۱۲۸ رویداد تأییدشده را در هر دسته می‌پذیرد و در سقف تعیین‌شده متوقف می‌شود. سقف از SQL اعتبارسنجی می‌شود و به صورت خودکار تغییر نمی‌کند.
+
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-destination` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای انجام شد. پس از قطع اتصال مصرف‌کننده بلافاصله بعد از commit، SQL روی offset ۵ و RabbitMQ روی ۱ بود. میزبان تازه offset ۵ را بازپخش کرد و زمان ثبت همان یک اثر SQL ثابت ماند. ادامه تا سقف ۹ رسید و رویداد offset ۱۱ برای اجرای بعدی باقی ماند.
+- موقعیت داخلی بدون مدرک انتشار و موقعیتی که به‌طور مصنوعی در SQL به‌عنوان رویداد ثبت شده بود ولی Stream آن را تحویل نداد، هر دو رد شدند. مدرک مصنوعی در پایان آزمون به مقدار اصلی بازگردانده شد.
+- حالت‌های دستی `--tx14-dirty-tail`، `--shared-stream-offset` و `--sql-stream-rotation` موفق بودند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر هشدار و خطا موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
+
+آزمون از سقف صریح و پنجرهٔ فعلی زیر ۱۰٬۰۰۰ offset استفاده کرد. آزمون انتقال دوم پس از ادامهٔ مصرف، ظرفیت فیزیکی tracking و خرابی روی میزبان‌های مستقل باقی‌اند.
