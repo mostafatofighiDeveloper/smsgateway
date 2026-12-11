@@ -4,6 +4,8 @@
 
 برای POC واقعی ماندگاری DLR در TX07/TX08، پس از اعمال migration، `dotnet run --project tests/Manual/DlrQuorum -c Release` را با `TX02_SQL_CONNECTION`، `TX02_RABBIT_USER` و `TX02_RABBIT_PASSWORD` اجرا کنید. فقط `SmsGatewayDB` توسعه پذیرفته می‌شود. این ابزار صف و رکوردهای مصنوعی را پاک می‌کند؛ [نتیجه و محدودیت](/TX07_TX08_DLR_LOCAL_REPORT.md) را بخوانید.
 
+برای تطبیق اتمیک TX08، پس از اعمال migration `DlrCorrelationEffects`، `dotnet run --project tests/Manual/DlrCorrelation -c Release` را با همان متغیرها اجرا کنید. آزمون برای خودش قسمت و صف مصنوعی می‌سازد و در پایان سناریو پاک می‌کند. [گزارش تطبیق](/TX08_CORRELATION_REPORT.md) محدودیت اتصال به TX06 و سیاست مالی را ثبت می‌کند.
+
 این برنامه‌ها ابزارهای توسعه‌اند و جداگانه اجرا می‌شوند.
 
 - `Tx02LostConfirmation`: پس از append، callback را نادیده می‌گیرد و بازپخش و pending ماندن Outbox را می‌سنجد. در دیتابیس توسعه رویداد آزمایشی پایدار می‌سازد.

@@ -39,7 +39,9 @@ public sealed class QuorumDlrIngress : IAsyncDisposable
     internal static void Validate(DlrReceipt receipt)
     {
         if (receipt.ReceiptId == Guid.Empty || string.IsNullOrWhiteSpace(receipt.ProviderAccount)
-            || receipt.ProviderAccount.Length > 128 || receipt.RawPayload is not { Length: > 0 and <= 8192 }
+            || receipt.ProviderAccount.Length > 128
+            || receipt.ProviderAccount.Any(c => c is < '!' or > '~')
+            || receipt.RawPayload is not { Length: > 0 and <= 8192 }
             || receipt.ReceivedAt.Kind != DateTimeKind.Utc)
             throw new ArgumentException("Invalid durable DLR receipt.");
     }
@@ -92,8 +94,26 @@ public sealed class SqlDlrReceiptStore(string connectionString)
     }
 }
 
-public sealed class QuorumDlrConsumer(IChannel channel, string queue, SqlDlrReceiptStore store)
+public sealed class QuorumDlrConsumer
 {
+    private readonly IChannel channel;
+    private readonly string queue;
+    private readonly Func<DlrReceipt, CancellationToken, Task> persist;
+
+    public QuorumDlrConsumer(IChannel channel, string queue, SqlDlrReceiptStore store)
+    {
+        this.channel = channel;
+        this.queue = queue;
+        persist = async (receipt, token) => { await store.StoreAsync(receipt, token); };
+    }
+
+    public QuorumDlrConsumer(IChannel channel, string queue, SqlDlrProcessor processor)
+    {
+        this.channel = channel;
+        this.queue = queue;
+        persist = async (receipt, token) => { await processor.StoreAndApplyAsync(receipt, token); };
+    }
+
     public async Task<bool> ProcessOneAsync(CancellationToken token)
     {
         var delivery = await channel.BasicGetAsync(queue, autoAck: false, token);
@@ -103,7 +123,7 @@ public sealed class QuorumDlrConsumer(IChannel channel, string queue, SqlDlrRece
         if (delivery.BasicProperties.MessageId != receipt.ReceiptId.ToString("N"))
             throw new InvalidDataException("DLR envelope ID mismatch.");
         // On any failure, the host must close this channel; the unacked delivery then requeues.
-        await store.StoreAsync(receipt, token);
+        await persist(receipt, token);
         await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, token);
         return true;
     }

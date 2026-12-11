@@ -4,6 +4,8 @@
 
 POC تازهٔ TX07/TX08 پس از اعمال مایگریشن `DurableInboundReceipt` روی SQL توسعه موفق شد: انتشار بدون مقصد رد شد، انتشار دارای مقصد تأیید شد، قطع مصرف‌کننده و اتصال SQL بدون ACK کارگزار بازیابی شدند، تکرار همان ReceiptId یک رکورد SQL گذاشت و قطع پس از commit و پیش از ACK نیز بدون اثر تکراری بازیابی شد. جزئیات در [TX07_TX08_DLR_LOCAL_REPORT.md](/TX07_TX08_DLR_LOCAL_REPORT.md) آمده است.
 
+آزمون تطبیق TX08 با migration `DlrCorrelationEffects` نیز موفق شد: DLR زودرس pending، تطبیق بعدی اتمیک، تکرار هم‌زمان بدون اثر اضافی، قرنطینهٔ دو تعارض و بازپخش پس از commit پیش از ACK. شمار SQL پس از بازپخش: دو رویداد معنایی، دو نمای وضعیت و دو intent بررسی مالی؛ بدون ثبت دفتر کل. [گزارش مستقل](/TX08_CORRELATION_REPORT.md).
+
 | شناسه | وضعیت | شاهد |
 | --- | --- | --- |
 | LOCAL-ENV-01 | PASS_LOCAL | RabbitMQ و SQL Server توسعه در حال اجرا؛ WSL توزیع نصب‌شده ندارد؛ Redis service یا executable در PATH یافت نشد. |
