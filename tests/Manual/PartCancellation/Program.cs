@@ -1,4 +1,6 @@
 using System.Data;
+using System.Diagnostics;
+using System.Reflection;
 using Microsoft.Data.SqlClient;
 using SmsGateway.Application;
 using SmsGateway.Domain;
@@ -10,6 +12,12 @@ if (!new SqlConnectionStringBuilder(connectionString).InitialCatalog.Equals("Sms
     throw new InvalidOperationException("Only SmsGatewayDB development is allowed.");
 using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
 var token = limit.Token;
+if (args is ["--settlement-child"])
+{
+    await new SqlSettlementPump(connectionString).RunOnceAsync(token);
+    return;
+}
+var processCut = args is ["--process-cut"];
 var owner = Guid.NewGuid();
 var code = "cancel-fixture-" + Guid.NewGuid().ToString("N");
 const string provider = "cancellation-simulator";
@@ -154,6 +162,10 @@ var capture = new SqlPartSettlement(connectionString);
 var captureId = acceptedEvidence;
 await RejectAsync(51091, () => capture.CaptureAsync(customer, attempts[3].PartId, Guid.NewGuid(), ambiguousEvidence, token));
 await RejectAsync(51090, () => capture.CaptureAsync(customer, attempts[0].PartId, Guid.NewGuid(), acceptedEvidence, token));
+if (processCut)
+    await VerifyProcessCutAsync();
+else
+{
 await using (var follower = new SqlConnection(connectionString))
 {
     await follower.OpenAsync(token);
@@ -200,6 +212,7 @@ await using (var job = new SqlCommand("""
     if (await job.ExecuteScalarAsync(token) is not 1)
         throw new InvalidOperationException("Restart did not acknowledge the already-captured job.");
 }
+}
 await using var verify = new SqlCommand("""
     SELECT (SELECT COUNT(*) FROM customer.AdmissionReleasePostings WHERE SubmissionId = @submission),
            (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId = @customer),
@@ -217,8 +230,110 @@ if (!await proof.ReadAsync(token) || proof.GetInt32(0) != 4 || proof.GetInt64(1)
     || proof.GetInt64(5) != 0 || proof.GetInt64(6) != 1)
     throw new InvalidOperationException("TX10 release count, balance, or ledger mismatch.");
 Console.WriteLine("TX12_FOUR_SQL_RACES_VERIFIED_TX10_FOUR_UNIQUE_BALANCED_RELEASES_AVAILABLE_98");
-Console.WriteLine("TX09_CAPTURE_RELEASE_RACE_REPLAY_AMBIGUOUS_VERIFIED_ONE_BALANCED_CAPTURE");
-Console.WriteLine("TX06_SETTLEMENT_QUEUE_DISABLED_POLICY_AND_POST_CAPTURE_RESTART_VERIFIED");
+Console.WriteLine(processCut ? "TX09_OS_PROCESS_KILLED_AFTER_COMMIT_RESTART_ONE_CAPTURE"
+    : "TX09_CAPTURE_RELEASE_RACE_REPLAY_AMBIGUOUS_VERIFIED_ONE_BALANCED_CAPTURE");
+
+async Task VerifyProcessCutAsync()
+{
+    await using var control = sql.CreateCommand();
+    control.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
+    control.Parameters.Add("@evidence", SqlDbType.UniqueIdentifier).Value = acceptedEvidence;
+    control.CommandText = "INSERT customer.AutomaticSettlementPolicies VALUES (1000000000 + @customer);";
+    await control.ExecuteNonQueryAsync(token);
+    await using var tx = (SqlTransaction)await sql.BeginTransactionAsync(token);
+    control.Transaction = tx;
+    control.CommandText = """
+        SELECT COUNT(*) FROM customer.SettlementJobs WITH (UPDLOCK, HOLDLOCK)
+        WHERE EvidenceId = @evidence;
+        """;
+    if (await control.ExecuteScalarAsync(token) is not 1)
+        throw new InvalidOperationException("Expected one durable settlement job.");
+
+    Process StartChild(string application)
+    {
+        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+        start.ArgumentList.Add("--settlement-child");
+        start.Environment["TX02_SQL_CONNECTION"] = new SqlConnectionStringBuilder(connectionString)
+        {
+            ApplicationName = application
+        }.ConnectionString;
+        return Process.Start(start) ?? throw new InvalidOperationException("Unable to start settlement process.");
+    }
+
+    var childName = $"tx09-crash-{Guid.NewGuid():N}";
+    using (var child = StartChild(childName))
+    {
+        try
+        {
+            control.Parameters.Add("@application", SqlDbType.NVarChar, 128).Value = childName;
+            control.CommandText = """
+                SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM customer.AdmissionCapturePostings WHERE EvidenceId = @evidence
+                ) AND EXISTS (
+                    SELECT 1 FROM customer.SettlementJobs WHERE EvidenceId = @evidence AND CompletedAt IS NULL
+                ) AND EXISTS (
+                    SELECT 1 FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id
+                    WHERE r.blocking_session_id = @@SPID AND s.program_name = @application
+                ) THEN 1 ELSE 0 END;
+                """;
+            var ready = false;
+            for (var poll = 0; poll < 150 && !child.HasExited; poll++)
+            {
+                if (await control.ExecuteScalarAsync(token) is 1) { ready = true; break; }
+                await Task.Delay(50, token);
+            }
+            if (!ready) throw new InvalidOperationException("Did not observe committed capture with the child blocked on queue completion.");
+            child.Kill();
+            await child.WaitForExitAsync(token);
+            // SQL can keep the submitted UPDATE waiting after its client has exited.
+            // Cancel that exact orphan before letting the blocker commit.
+            await using var reaper = new SqlConnection(connectionString);
+            await reaper.OpenAsync(token);
+            await using var orphan = new SqlCommand("""
+                DECLARE @session int;
+                SELECT @session = r.session_id FROM sys.dm_exec_requests r
+                JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id
+                WHERE r.blocking_session_id = @blocker AND s.program_name = @application AND r.database_id = DB_ID();
+                IF @session IS NOT NULL
+                BEGIN
+                    DECLARE @kill nvarchar(32) = N'KILL ' + CONVERT(nvarchar(10), @session);
+                    EXEC (@kill);
+                END;
+                """, reaper);
+            orphan.Parameters.Add("@blocker", SqlDbType.Int).Value = sql.ServerProcessId;
+            orphan.Parameters.Add("@application", SqlDbType.NVarChar, 128).Value = childName;
+            await orphan.ExecuteNonQueryAsync(token);
+            control.CommandText = "SELECT COUNT(*) FROM customer.SettlementJobs WHERE EvidenceId = @evidence AND CompletedAt IS NULL;";
+            if (await control.ExecuteScalarAsync(token) is not 1)
+                throw new InvalidOperationException("The job was not pending after process termination.");
+        }
+        finally
+        {
+            if (!child.HasExited) { child.Kill(); await child.WaitForExitAsync(); }
+        }
+    }
+    await tx.CommitAsync(token);
+    control.Transaction = null;
+    if (await control.ExecuteScalarAsync(token) is not 1)
+        throw new InvalidOperationException("The job completed before restart.");
+    using (var restarted = StartChild(childName + "-restart"))
+    {
+        try
+        {
+            await restarted.WaitForExitAsync(token);
+            if (restarted.ExitCode != 0)
+                throw new InvalidOperationException($"Restarted settlement failed ({restarted.ExitCode}): "
+                    + await restarted.StandardError.ReadToEndAsync(token));
+        }
+        finally { if (!restarted.HasExited) restarted.Kill(); }
+    }
+    control.CommandText = """
+        SELECT COUNT(*) FROM customer.SettlementJobs WHERE EvidenceId = @evidence AND CompletedAt IS NOT NULL;
+        """;
+    if (await control.ExecuteScalarAsync(token) is not 1)
+        throw new InvalidOperationException("Recovery did not complete the settlement job.");
+}
 
 static async Task RejectAsync(int number, Func<Task> run)
 {
