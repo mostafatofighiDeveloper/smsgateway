@@ -16,7 +16,7 @@ internal static class StreamRotationTest
 {
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
         int? replayAllowance, bool tx14 = false, bool verifyDestination = false, bool dirtyTail = false, bool secondTransfer = false,
-        bool legacyHistory = false, bool physicalBudget = false)
+        bool legacyHistory = false, bool physicalBudget = false, string? byteScenario = null)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -38,7 +38,8 @@ internal static class StreamRotationTest
         var sourceCapacity = replayAllowance is int allowance ? 1 + 2 * (StreamRotationLoadTest.Events + allowance) : 5;
         await ProvisionSqlAsync(db, oldOwner, authorities, source, sourceIncarnation,
             capacity: sourceCapacity, replayAllowance: replayAllowance ?? 1);
-        await ProvisionSqlAsync(db, newOwner, authorities, next, nextIncarnation, capacity: 50);
+        await ProvisionSqlAsync(db, newOwner, authorities, next, nextIncarnation, capacity: byteScenario is null ? 50 : 200);
+        var destinationSpec = byteScenario is null ? new StreamSpec(next) : Tx14ByteCapacityTest.CreateSpec(next, byteScenario);
 
         await using var setup = new SqlCommand("""
             INSERT customer.Tenants(Code, DisplayName) VALUES (@producer, N'TX02 rotation fixture');
@@ -55,7 +56,7 @@ internal static class StreamRotationTest
         try
         {
             await system.CreateStream(new StreamSpec(source));
-            await system.CreateStream(new StreamSpec(next));
+            await system.CreateStream(destinationSpec);
             try
             {
                 await WriteMarkerAsync(system, source, sourceIncarnation, timeout);
@@ -71,7 +72,7 @@ internal static class StreamRotationTest
                 catch (InvalidDataException error) when (error.Message.Contains("incarnation", StringComparison.Ordinal)) { }
 
                 await system.DeleteStream(next);
-                await system.CreateStream(new StreamSpec(next));
+                await system.CreateStream(destinationSpec);
                 await WriteMarkerAsync(system, next, nextIncarnation, timeout);
                 if (replayAllowance is int margin)
                 {
@@ -229,7 +230,7 @@ internal static class StreamRotationTest
                         }
 
                         await system.DeleteStream(next);
-                        await system.CreateStream(new StreamSpec(next));
+                        await system.CreateStream(destinationSpec);
                         await WriteMarkerAsync(system, next, nextIncarnation, timeout);
                         var disabled = new ServiceCollection().AddTx14Materializer(new ConfigurationBuilder().Build());
                         if (disabled.Any(service => service.ServiceType == typeof(IHostedService)))
@@ -387,6 +388,12 @@ internal static class StreamRotationTest
                             await probe.Close();
                         }
                         finally { await publisher.Close(); }
+                        if (byteScenario is not null)
+                        {
+                            await Tx14ByteCapacityTest.RunAsync(connection, db, system, next, nextIncarnation,
+                                newOwner.OriginalConfig, endpoint, timeout, customer, byteScenario, AdmitAsync);
+                            return;
+                        }
                         if (physicalBudget)
                         {
                             await SetAvailableSlotsAsync(8, ready: false);
@@ -741,11 +748,11 @@ internal static class StreamRotationTest
                         throw new InvalidOperationException("Fresh admission was not blocked while the route was paused.");
                 }
 
-                async Task<AdmissionResult> AdmitAsync(string key, bool allowUnavailable = false)
+                async Task<AdmissionResult> AdmitAsync(string key, bool allowUnavailable = false, string? parts = null)
                 {
                     var result = await admission.AdmitAsync(customer, "rotation-fixture", key,
                         SHA256.HashData(Encoding.UTF8.GetBytes(key)), "+12025550123",
-                        """[{"Encoding":0,"Payload":"41"}]""", "IRR", 10, 1, default);
+                        parts ?? """[{"Encoding":0,"Payload":"41"}]""", "IRR", 10, 1, default);
                     if (result.ErrorCode is not null && !allowUnavailable)
                         throw new InvalidOperationException($"Unexpected admission result: {result.ErrorCode}.");
                     return result;

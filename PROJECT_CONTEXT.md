@@ -46,3 +46,5 @@ TX14 can transfer a prior destination using its persisted import history and con
 Legacy TX14 import reconstruction requires the original fenced journal, a completed SQL cutover and the matching destination prefix. The operation records provenance with the manifest and leaves admission and consumer tracking unchanged.
 
 TX14 budgets account for physical Stream positions, imported markers and consumer tracking. Admission waits for an observed budget on older destinations and preserves the configured replay allowance.
+
+The TX14 development harness now measures logical Osiris file bytes across rollover and tests SQL pause and replay under a real retention setting and a simulated disk quota. Operational byte-based admission control remains open.

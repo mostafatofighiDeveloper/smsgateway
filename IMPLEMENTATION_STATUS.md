@@ -198,6 +198,8 @@ Legacy TX14 import history can now be reconstructed from a retained, fenced orig
 
 TX14 now reconciles physical Stream positions and reserves tracking plus possible snapshots before writes. The development budget stopped fresh admission and preserved one replay after a lost confirm, then refused further tracking and admission at the configured budget limit.
 
+The TX14 byte harness measured two Osiris segments, including tracking delta, snapshot and index bytes. Real Stream retention and an experimental disk quota each triggered a SQL admission pause while leaving room for same-ID replay. The byte gate runs in the manual harness.
+
 Three provider simulators were published to D:. All three IIS sites passed local HTTP-to-RabbitMQ-to-SQL checks after their app pools received read access to the published files. See [the simulator report](PROVIDER_SIMULATOR_REPORT.md).
 
 The local HTTP submitter now exercised TX05/TX06 against all three IIS profiles. The same DLR transitioned from PendingCorrelation to Linked after TX06, with one durable effect after replay. See [the end-to-end report](IIS_DISPATCH_E2E_REPORT.md).
