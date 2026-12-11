@@ -241,6 +241,8 @@ async Task VerifyRefundAsync()
     var part = attempts[5].PartId;
     const string reason = "DevelopmentTest";
     var operation = Guid.NewGuid();
+    var requester = Guid.NewGuid();
+    var approver = Guid.NewGuid();
     await RejectAsync(51094, () => refund.RefundAsync(customer, part, operation, 1, reason, token));
     await using var check = new SqlCommand("""
         INSERT customer.RefundPolicies VALUES (1000000000 + @customer, 'DevelopmentTest', 2);
@@ -251,13 +253,24 @@ async Task VerifyRefundAsync()
     await RejectAsync(51094, () => refund.RefundAsync(customer, attempts[3].PartId, operation, 1, reason, token));
     await RejectAsync(51094, () => refund.RefundAsync(customer, part, operation, 1, "OtherReason", token));
     await RejectAsync(51087, () => refund.RefundAsync(long.MaxValue, part, operation, 1, reason, token));
-    await RejectAsync(51095, () => refund.RefundAsync(customer, part, operation, 4, reason, token));
-    await RejectAsync(51095, () => refund.RefundAsync(customer, part, operation, 3, reason, token));
+    await RejectAsync(51096, () => SubmitAsync(operation));
+    await refund.RecordDecisionAsync(customer, part, operation, 1, reason, requester, false, token);
+    await RejectAsync(51096, () => SubmitAsync(operation));
+    await RejectAsync(51096, () => refund.RecordDecisionAsync(customer, part, operation, 1, reason, requester, true, token));
+    await refund.RecordDecisionAsync(customer, part, operation, 1, reason, approver, true, token);
+    await RejectAsync(51096, () => refund.RefundAsync(customer, part, operation, 2, reason, token));
+    foreach (var amount in new[] { 4, 3 })
+    {
+        var excessive = await ApproveAsync(amount);
+        await RejectAsync(51095, () => refund.RefundAsync(customer, part, excessive, amount, reason, token));
+    }
 
     var replay = await Task.WhenAll(SubmitAsync(operation), SubmitAsync(operation));
     if (replay.Count(posted => posted) != 1) throw new InvalidOperationException("Duplicate refund posted twice.");
     await RejectAsync(51088, () => refund.RefundAsync(customer, part, operation, 2, reason, token));
-    var competing = await Task.WhenAll(TryRemainingAsync(), TryRemainingAsync());
+    var firstRemaining = await ApproveAsync(1);
+    var secondRemaining = await ApproveAsync(1);
+    var competing = await Task.WhenAll(TryRemainingAsync(firstRemaining), TryRemainingAsync(secondRemaining));
     if (competing.Count(posted => posted) != 1) throw new InvalidOperationException("Remaining refund was not serialized.");
     check.CommandText = """
         SELECT (SELECT COUNT(*) FROM customer.AdmissionRefundLedger WHERE SubmissionId = @submission),
@@ -272,9 +285,17 @@ async Task VerifyRefundAsync()
     Console.WriteLine("TX11_CONCURRENT_REPLAY_AND_REFUND_CAP_VERIFIED");
 
     Task<bool> SubmitAsync(Guid id) => refund.RefundAsync(customer, part, id, 1, reason, token);
-    async Task<bool> TryRemainingAsync()
+    async Task<Guid> ApproveAsync(long amount)
     {
-        try { return await SubmitAsync(Guid.NewGuid()); }
+        var id = Guid.NewGuid();
+        await refund.RecordDecisionAsync(customer, part, id, amount, reason, requester, false, token);
+        await refund.RecordDecisionAsync(customer, part, id, amount, reason, approver, true, token);
+        return id;
+    }
+
+    async Task<bool> TryRemainingAsync(Guid id)
+    {
+        try { return await SubmitAsync(id); }
         catch (SqlException error) when (error.Number == 51095) { return false; }
     }
 }

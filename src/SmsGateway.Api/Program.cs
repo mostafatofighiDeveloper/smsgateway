@@ -19,4 +19,6 @@ app.MapGet("/health/ready", () => Results.Problem(
 app.MapPost("/api/v1/internal/admissions", AdmissionEndpoint.Handle)
     .WithMetadata(new RequestSizeLimitAttribute(160_000));
 app.MapPost("/api/v1/internal/parts/{partId:long}/cancel", CancellationEndpoint.Handle);
+app.MapPost("/api/v1/internal/parts/{partId:long}/refund/{action}", RefundEndpoint.Handle)
+    .WithMetadata(new RequestSizeLimitAttribute(1024));
 app.Run();

@@ -40,8 +40,11 @@ public sealed class RefundCapturedParts : Migration
             JOIN messaging.Submissions s ON s.Id = c.SubmissionId
             CROSS APPLY (VALUES ('Captured', -r.AmountMinor), ('Available', r.AmountMinor)) line(AccountKind, AmountMinor);
             """);
-        migrationBuilder.Sql("""
-            CREATE PROCEDURE messaging.RefundCapturedPart
+        migrationBuilder.Sql(RefundDefinition);
+    }
+
+    internal const string RefundDefinition = """
+            CREATE OR ALTER PROCEDURE messaging.RefundCapturedPart
                 @Operation uniqueidentifier, @Customer bigint, @Part bigint, @Amount bigint, @Reason varchar(64)
             AS
             BEGIN
@@ -83,8 +86,7 @@ public sealed class RefundCapturedParts : Migration
                 COMMIT;
                 SELECT CAST(1 AS bit);
             END;
-            """);
-    }
+            """;
 
     protected override void Down(MigrationBuilder migrationBuilder) => migrationBuilder.Sql("""
         IF EXISTS (SELECT 1 FROM customer.AdmissionRefundPostings) THROW 51095, 'Refund evidence must be retained', 1;
