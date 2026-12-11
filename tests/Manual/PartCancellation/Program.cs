@@ -33,7 +33,7 @@ await using var seed = new SqlCommand("""
     DECLARE @tenant bigint = SCOPE_IDENTITY();
     INSERT customer.Customers(TenantId, Code) VALUES (@tenant, @code);
     DECLARE @customer bigint = SCOPE_IDENTITY();
-    INSERT customer.AdmissionCredit VALUES (@customer, 'IRR', 94);
+    INSERT customer.AdmissionCredit VALUES (@customer, 'IRR', 82);
     INSERT messaging.DispatchOwners VALUES (@customer, @owner, 1);
     DECLARE @now datetime2(3) = SYSUTCDATETIME(), @event uniqueidentifier = NEWID();
     INSERT messaging.Submissions(CustomerId, ReceivedAt) VALUES (@customer, @now);
@@ -44,7 +44,7 @@ await using var seed = new SqlCommand("""
         SELECT @message, n, 0, 0x41 FROM (VALUES (1),(2),(3),(4),(5),(6)) v(n);
     INSERT customer.SettlementPolicies VALUES (1000000000 + @customer, 'Accepted');
     INSERT messaging.AdmissionReservations (SubmissionId, Currency, UnitPriceMinor, TotalMinor, PolicyVersionId)
-        VALUES (@submission, 'IRR', 1, 6, 1000000000 + @customer);
+        VALUES (@submission, 'IRR', 3, 18, 1000000000 + @customer);
     INSERT integration.OutboxEvents (EventId, SubmissionId, EventType, SchemaVersion, Payload, CreatedAt, PublishedAt)
         VALUES (@event, @submission, 'AdmissionRecorded', 1, 0x7B7D, @now, @now);
     INSERT integration.PublicationConfirmations VALUES (@event, NEWID(), 'cancel-fixture', 0, @now);
@@ -225,13 +225,59 @@ await using var verify = new SqlCommand("""
 verify.Parameters.Add("@submission", SqlDbType.BigInt).Value = submission;
 verify.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
 await using var proof = await verify.ExecuteReaderAsync(token);
-if (!await proof.ReadAsync(token) || proof.GetInt32(0) != 4 || proof.GetInt64(1) != 98
+if (!await proof.ReadAsync(token) || proof.GetInt32(0) != 4 || proof.GetInt64(1) != 94
     || proof.GetInt64(2) != 0 || proof.GetInt32(3) != 8 || proof.GetInt32(4) != 1
-    || proof.GetInt64(5) != 0 || proof.GetInt64(6) != 1)
+    || proof.GetInt64(5) != 0 || proof.GetInt64(6) != 3)
     throw new InvalidOperationException("TX10 release count, balance, or ledger mismatch.");
-Console.WriteLine("TX12_FOUR_SQL_RACES_VERIFIED_TX10_FOUR_UNIQUE_BALANCED_RELEASES_AVAILABLE_98");
+await proof.DisposeAsync();
+Console.WriteLine("TX12_FOUR_SQL_RACES_VERIFIED_TX10_FOUR_UNIQUE_BALANCED_RELEASES_AVAILABLE_94");
 Console.WriteLine(processCut ? "TX09_OS_PROCESS_KILLED_AFTER_COMMIT_RESTART_ONE_CAPTURE"
     : "TX09_CAPTURE_RELEASE_RACE_REPLAY_AMBIGUOUS_VERIFIED_ONE_BALANCED_CAPTURE");
+if (!processCut) await VerifyRefundAsync();
+
+async Task VerifyRefundAsync()
+{
+    var refund = new SqlPartRefund(connectionString);
+    var part = attempts[5].PartId;
+    const string reason = "DevelopmentTest";
+    var operation = Guid.NewGuid();
+    await RejectAsync(51094, () => refund.RefundAsync(customer, part, operation, 1, reason, token));
+    await using var check = new SqlCommand("""
+        INSERT customer.RefundPolicies VALUES (1000000000 + @customer, 'DevelopmentTest', 2);
+        """, sql);
+    check.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
+    check.Parameters.Add("@submission", SqlDbType.BigInt).Value = submission;
+    await check.ExecuteNonQueryAsync(token);
+    await RejectAsync(51094, () => refund.RefundAsync(customer, attempts[3].PartId, operation, 1, reason, token));
+    await RejectAsync(51094, () => refund.RefundAsync(customer, part, operation, 1, "OtherReason", token));
+    await RejectAsync(51087, () => refund.RefundAsync(long.MaxValue, part, operation, 1, reason, token));
+    await RejectAsync(51095, () => refund.RefundAsync(customer, part, operation, 4, reason, token));
+    await RejectAsync(51095, () => refund.RefundAsync(customer, part, operation, 3, reason, token));
+
+    var replay = await Task.WhenAll(SubmitAsync(operation), SubmitAsync(operation));
+    if (replay.Count(posted => posted) != 1) throw new InvalidOperationException("Duplicate refund posted twice.");
+    await RejectAsync(51088, () => refund.RefundAsync(customer, part, operation, 2, reason, token));
+    var competing = await Task.WhenAll(TryRemainingAsync(), TryRemainingAsync());
+    if (competing.Count(posted => posted) != 1) throw new InvalidOperationException("Remaining refund was not serialized.");
+    check.CommandText = """
+        SELECT (SELECT COUNT(*) FROM customer.AdmissionRefundLedger WHERE SubmissionId = @submission),
+               (SELECT SUM(AmountMinor) FROM customer.AdmissionRefundLedger WHERE SubmissionId = @submission),
+               (SELECT SUM(AmountMinor) FROM customer.AdmissionRefundLedger WHERE SubmissionId = @submission AND AccountKind = 'Available'),
+               (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId = @customer);
+        """;
+    await using var evidence = await check.ExecuteReaderAsync(token);
+    if (!await evidence.ReadAsync(token) || evidence.GetInt32(0) != 4 || evidence.GetInt64(1) != 0
+        || evidence.GetInt64(2) != 2 || evidence.GetInt64(3) != 96)
+        throw new InvalidOperationException("Refund ledger and available credit diverged.");
+    Console.WriteLine("TX11_CONCURRENT_REPLAY_AND_REFUND_CAP_VERIFIED");
+
+    Task<bool> SubmitAsync(Guid id) => refund.RefundAsync(customer, part, id, 1, reason, token);
+    async Task<bool> TryRemainingAsync()
+    {
+        try { return await SubmitAsync(Guid.NewGuid()); }
+        catch (SqlException error) when (error.Number == 51095) { return false; }
+    }
+}
 
 async Task VerifyProcessCutAsync()
 {
