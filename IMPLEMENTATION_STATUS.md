@@ -178,6 +178,8 @@ TX12 now shares the TX04/TX05 part lock and records cancellation outcomes by ope
 
 TX14 source preflight verified paused admission, live broker fencing and SQL-to-Stream publication watermark agreement on development. See [the TX14 report](TX14_STORAGE_PREFLIGHT_REPORT.md) for the remaining cutover gates.
 
+TX14 destination preflight verified matching Stream history and exact SQL/RabbitMQ consumer watermarks on development before reopening admission. The SQL checkpoint was seeded by the test. The operational consumer checkpoint and independent-host validation remain open.
+
 Three provider simulators were published to D:. All three IIS sites passed local HTTP-to-RabbitMQ-to-SQL checks after their app pools received read access to the published files. See [the simulator report](PROVIDER_SIMULATOR_REPORT.md).
 
 The local HTTP submitter now exercised TX05/TX06 against all three IIS profiles. The same DLR transitioned from PendingCorrelation to Linked after TX06, with one durable effect after replay. See [the end-to-end report](IIS_DISPATCH_E2E_REPORT.md).

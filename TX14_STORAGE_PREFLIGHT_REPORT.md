@@ -6,4 +6,13 @@ watermark این پیش‌بررسی آخرین offset انتشار تأییدش
 
 فرمان `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release -- --tx14-preflight` روی SQL و RabbitMQ تک‌گره‌ای توسعه اجرا شد. پذیرش باز، Outbox معوق، نبود واگذاری تکمیل‌شده، watermark اشتباه و offset متفاوت میان SQL و Stream رد شدند. پس از انتقال نسل، حساب قبلی از کارگزار قطع شد و اتصال مجدد آن رد شد. با تطبیق داده‌ها، نسل ۲، شمارهٔ انتشار ۱ و offset ۱ تأیید شدند و پذیرش جدید همچنان متوقف بود.
 
-این آزمون پوشش خواندن prefix تأییدشدهٔ Stream تا نشانگر آخرین انتشار و شناسهٔ ناشر اختصاصی را دارد. تأیید تاریخچهٔ مقصد، watermark پردازش مصرف‌کننده، append خارج از ناشر ثبت‌شده پس از نشانگر و خرابی روی میزبان‌های مستقل برای cutover بازند. پنجرهٔ خواندن فعلی کمتر از ۱۰٬۰۰۰ offset است.
+## پیش‌بررسی مقصد
+
+`VerifyAndSwitchAsync` با قفل انتشار هر دو مالک، هویت Stream مقصد و بایت‌های تاریخچه را در offsetهای اصلی تا نشانگر پایان تطبیق می‌دهد. watermark مصرف‌کننده باید در RabbitMQ و SQL دقیقاً برابر آخرین offset تأییدشده باشد. کنترل نهایی SQL، ظرفیت رزروشده برای تاریخچه و نبود تخصیص قبلی مقصد را هم بررسی می‌کند و مسیر و بازشدن پذیرش را در یک تراکنش ثبت می‌کند. گردش عادی نمی‌تواند این کنترل را برای مبدأ دارای سابقهٔ واگذاری دور بزند.
+
+- `dotnet ef database update --project src/SmsGateway.Infrastructure` مایگریشن `20261211210000_StorageConsumerCheckpoints` را روی SQL توسعه اعمال کرد.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-destination` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای اجرا شد. تاریخچهٔ ناقص یا متفاوت، watermark عقب‌ماندهٔ RabbitMQ و نبود checkpoint SQL پذیرش را متوقف نگه داشتند. با تطبیق هر دو watermark و تاریخچه، درخواست تازه پذیرفته شد.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --sql-stream-rotation` رگرسیون گردش عادی، توقف درخواست تازه و بازپخش را تأیید کرد.
+- `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شد. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون را گذراند.
+
+آزمون از checkpoint مصنوعی استفاده کرد. اتصال ثبت checkpoint به تراکنش آثار پایدار مصرف‌کننده، بررسی append خارج از ناشر پس از نشانگر و خرابی روی میزبان‌های مستقل باقی‌اند. پنجرهٔ خواندن فعلی کمتر از ۱۰٬۰۰۰ offset است.

@@ -9,10 +9,60 @@ public sealed record StorageTransferEvidence(Guid Incarnation, long Generation, 
 /// <summary>Verifies the paused source and its confirmed publication watermark after a fenced publisher handoff.</summary>
 public sealed class StorageTransferPreflight(string connectionString, RabbitMqPublisherHandoff handoff)
 {
+    public const string ConsumerReference = "sms-gateway-materializer";
+
     public async Task<StorageTransferEvidence> CheckAsync(string producer, long previousGeneration,
         long expectedWatermark, StreamSystemConfig successor, CancellationToken token)
     {
         await using var producerLock = await new SqlPublishingIdStore(connectionString).AcquireProducerAsync(producer, token);
+        var result = await CheckSourceAsync(producer, previousGeneration, expectedWatermark, successor, token);
+        return result.Evidence;
+    }
+
+    public async Task<StorageTransferEvidence> VerifyAndSwitchAsync(long customerId, string source, long previousGeneration,
+        long expectedWatermark, StreamSystemConfig successor, string destination, StreamSystemConfig destinationBroker,
+        CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(customerId);
+        if (string.Equals(source, destination, StringComparison.Ordinal))
+            throw new ArgumentException("TX14 requires a distinct destination.", nameof(destination));
+        var locks = new SqlPublishingIdStore(connectionString);
+        var order = new[] { source, destination }.Order(StringComparer.Ordinal).ToArray();
+        await using var first = await locks.AcquireProducerAsync(order[0], token);
+        await using var second = await locks.AcquireProducerAsync(order[1], token);
+        var result = await CheckSourceAsync(source, previousGeneration, expectedWatermark, successor, token);
+        var authority = await new SqlStreamPublisherAuthorityStore(connectionString).ReadActiveStreamAsync(destination, token)
+            ?? throw new InvalidOperationException("The destination has no active stream authority.");
+        if (destinationBroker.VirtualHost != authority.VirtualHost
+            || destinationBroker.UserName != RabbitMqPublisherHandoff.OwnerUser(authority.ScopeId, authority.Generation))
+            throw new InvalidOperationException("The destination credential does not match the SQL authority.");
+        var broker = await StreamSystem.Create(destinationBroker);
+        try
+        {
+            await new StreamEventPositionReader(broker).VerifyPublicationPrefixAsync(authority.Stream,
+                authority.Incarnation, result.Publications, token);
+            if (await broker.QueryOffset(ConsumerReference, authority.Stream) != (ulong)expectedWatermark)
+                throw new InvalidOperationException("The destination consumer watermark does not match the verified history.");
+            var producerProbe = await broker.CreateRawProducer(new RawProducerConfig(authority.Stream) { Reference = destination });
+            try
+            {
+                if (await producerProbe.GetLastPublishingId() != 0)
+                    throw new InvalidOperationException("The destination already has an active publishing history.");
+            }
+            finally { await producerProbe.Close(); }
+        }
+        finally { await broker.Close(); }
+
+        await VerifyFenceAsync(result.Authority, previousGeneration, result.Node, token);
+        await new StreamRouteRotation(connectionString).SwitchVerifiedAsync(customerId, source, destination,
+            authority, result.Evidence, token);
+        return result.Evidence;
+    }
+
+    private async Task<(StorageTransferEvidence Evidence, ActiveStreamPublisher Authority, string Node,
+        Dictionary<long, byte[]> Publications)> CheckSourceAsync(string producer, long previousGeneration,
+        long expectedWatermark, StreamSystemConfig successor, CancellationToken token)
+    {
         var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
         var authority = await authorities.ReadActiveStreamAsync(producer, token)
             ?? throw new InvalidOperationException("No active stream authority for TX14.");
@@ -26,6 +76,7 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
             throw new InvalidOperationException("The successor credential does not match the SQL authority.");
         await VerifyFenceAsync(authority, previousGeneration, before.Node, token);
         var broker = await StreamSystem.Create(successor);
+        var expected = new Dictionary<long, byte[]>();
         try
         {
             var producerProbe = await broker.CreateRawProducer(new RawProducerConfig(authority.Stream) { Reference = producer });
@@ -37,7 +88,6 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
             finally { await producerProbe.Close(); }
             var reader = new StreamEventPositionReader(broker);
             var publications = new SqlPublicationStore(connectionString);
-            var expected = new Dictionary<long, byte[]>();
             foreach (var item in before.Events)
             {
                 var publication = await publications.ReadConfirmedAsync(item.Id, token)
@@ -52,7 +102,8 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
         if (after.Node != before.Node || !after.Events.SequenceEqual(before.Events)
             || await authorities.ReadActiveStreamAsync(producer, token) != authority)
             throw new InvalidOperationException("The source changed during TX14 preflight.");
-        return new(authority.Incarnation, authority.Generation, before.Events.Count, expectedWatermark, before.Events.Count);
+        return (new(authority.Incarnation, authority.Generation, before.Events.Count, expectedWatermark,
+            before.Events.Count), authority, before.Node, expected);
     }
 
     private async Task VerifyFenceAsync(ActiveStreamPublisher authority, long prior, string node, CancellationToken token)

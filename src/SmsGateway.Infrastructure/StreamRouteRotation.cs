@@ -46,6 +46,16 @@ public sealed class StreamRouteRotation(string connectionString)
         }
         finally { await broker.Close(); }
 
+        await SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, null, token);
+    }
+
+    internal Task SwitchVerifiedAsync(long customerId, string expectedProducer, string destinationProducer,
+        ActiveStreamPublisher destination, StorageTransferEvidence evidence, CancellationToken token) =>
+        SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, evidence, token);
+
+    private async Task SwitchCoreAsync(long customerId, string expectedProducer, string destinationProducer,
+        ActiveStreamPublisher destination, StorageTransferEvidence? evidence, CancellationToken token)
+    {
         await using var db = new SqlConnection(connectionString);
         await db.OpenAsync(token);
         await using var command = new SqlCommand("""
@@ -58,6 +68,33 @@ public sealed class StreamRouteRotation(string connectionString)
             IF @actual IS NULL OR @actual COLLATE Latin1_General_100_BIN2 <> @expected
                 THROW 51060, 'The current publication route changed', 1;
             IF @pausedAt IS NULL THROW 51063, 'Pause admission before rotating the stream', 1;
+            IF @sourceIncarnation IS NULL AND EXISTS (
+                SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
+                WHERE ProducerName = @expected)
+                THROW 51064, 'A handed-off source requires verified TX14 cutover', 1;
+            IF @sourceIncarnation IS NOT NULL
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM integration.StreamPublisherAuthorities a WITH (HOLDLOCK)
+                    JOIN integration.StreamIncarnations i WITH (HOLDLOCK) ON i.ProducerName = a.ProducerName
+                    WHERE a.ProducerName = @expected AND i.Incarnation = @sourceIncarnation AND a.Generation = @sourceGeneration
+                    AND NOT EXISTS (SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
+                                    WHERE ProducerName = @expected AND CompletedAt IS NULL)
+                ) OR EXISTS (
+                    SELECT 1 FROM integration.AdmissionPublisherRoutes WITH (UPDLOCK, HOLDLOCK)
+                    WHERE (ProducerName = @expected AND PausedAtUtc IS NULL) OR ProducerName = @destination
+                ) OR EXISTS (
+                    SELECT 1 FROM integration.StreamRelayAssignments WITH (HOLDLOCK) WHERE ProducerName = @destination
+                ) OR EXISTS (
+                    SELECT 1 FROM integration.StreamPublishingIds WITH (HOLDLOCK) WHERE ProducerName = @destination
+                ) OR NOT EXISTS (
+                    SELECT 1 FROM integration.StorageConsumerCheckpoints WITH (HOLDLOCK)
+                    WHERE Incarnation = @incarnation AND CommittedOffset = @watermark
+                ) OR NOT EXISTS (
+                    SELECT 1 FROM integration.StreamRelayBudgets WITH (HOLDLOCK)
+                    WHERE Incarnation = @incarnation AND Reserved >= @watermark + 2
+                ) THROW 51064, 'TX14 destination checkpoint, capacity or source fencing state is invalid', 1;
+            END;
             IF EXISTS (
                 SELECT 1 FROM messaging.Submissions s WITH (HOLDLOCK)
                 JOIN integration.OutboxEvents o WITH (HOLDLOCK) ON o.SubmissionId = s.Id
@@ -85,6 +122,9 @@ public sealed class StreamRouteRotation(string connectionString)
         command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = destination.Incarnation;
         command.Parameters.Add("@stream", SqlDbType.NVarChar, 128).Value = destination.Stream;
         command.Parameters.Add("@vhost", SqlDbType.NVarChar, 128).Value = destination.VirtualHost;
+        command.Parameters.Add("@sourceIncarnation", SqlDbType.UniqueIdentifier).Value = (object?)evidence?.Incarnation ?? DBNull.Value;
+        command.Parameters.Add("@sourceGeneration", SqlDbType.BigInt).Value = (object?)evidence?.Generation ?? DBNull.Value;
+        command.Parameters.Add("@watermark", SqlDbType.BigInt).Value = (object?)evidence?.Offset ?? DBNull.Value;
         await command.ExecuteNonQueryAsync(token);
     }
 

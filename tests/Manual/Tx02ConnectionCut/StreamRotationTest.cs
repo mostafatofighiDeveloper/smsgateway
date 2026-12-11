@@ -10,7 +10,7 @@ using SmsGateway.Infrastructure;
 internal static class StreamRotationTest
 {
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
-        int? replayAllowance, bool tx14 = false)
+        int? replayAllowance, bool tx14 = false, bool verifyDestination = false)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -172,7 +172,77 @@ internal static class StreamRotationTest
                         throw new InvalidOperationException("Unexpected TX14 evidence.");
                     await RequirePausedAsync();
                     Console.WriteLine("TX14_ADMISSION_PAUSED_OLD_OWNER_FENCED_WATERMARK_MATCHED_NO_CUTOVER");
+                    if (verifyDestination)
+                        await CheckDestinationAsync();
                     return;
+
+                    async Task CheckDestinationAsync()
+                    {
+                        Task<StorageTransferEvidence> SwitchAsync(CancellationToken token = default) =>
+                            preflight.VerifyAndSwitchAsync(customer, source, 1, initialPosition.Offset,
+                                oldOwner.ReplacementConfig, next, newOwner.OriginalConfig, token);
+
+                        try
+                        {
+                            await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
+                            throw new InvalidOperationException("Ordinary rotation bypassed TX14.");
+                        }
+                        catch (SqlException error) when (error.Number == 51064) { }
+                        using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
+                        {
+                            try { await SwitchAsync(limit.Token); throw new InvalidOperationException("Missing history was accepted."); }
+                            catch (OperationCanceledException) when (limit.IsCancellationRequested) { }
+                        }
+                        await RequirePausedAsync();
+
+                        await PublishFixtureAsync(Encoding.UTF8.GetBytes("""{"eventId":"different"}"""));
+                        try { await SwitchAsync(); throw new InvalidOperationException("Divergent history was accepted."); }
+                        catch (InvalidDataException) { }
+                        await RequirePausedAsync();
+
+                        await system.DeleteStream(next);
+                        await system.CreateStream(new StreamSpec(next));
+                        await WriteMarkerAsync(system, next, nextIncarnation, timeout);
+                        await PublishFixtureAsync(Encoding.UTF8.GetBytes(eventBeforeTransfer.Envelope));
+                        await PublishFixtureAsync(StreamEventPositionReader.EncodeLookupBarrier(Guid.NewGuid()));
+                        await system.StoreOffset(StorageTransferPreflight.ConsumerReference, next, 0);
+                        try { await SwitchAsync(); throw new InvalidOperationException("Behind consumer was accepted."); }
+                        catch (InvalidOperationException error) when (error.Message.Contains("consumer watermark", StringComparison.Ordinal)) { }
+                        await RequirePausedAsync();
+
+                        await system.StoreOffset(StorageTransferPreflight.ConsumerReference, next, (ulong)initialPosition.Offset);
+                        try { await SwitchAsync(); throw new InvalidOperationException("Missing SQL checkpoint was accepted."); }
+                        catch (SqlException error) when (error.Number == 51064) { }
+                        await RequirePausedAsync();
+                        await using var checkpoint = new SqlCommand("""
+                            INSERT integration.StorageConsumerCheckpoints (Incarnation, CommittedOffset) VALUES (@incarnation, @offset);
+                            UPDATE integration.StreamRelayBudgets SET Reserved = @offset + 2 WHERE Incarnation = @incarnation;
+                            """, db);
+                        checkpoint.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                        checkpoint.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset;
+                        await checkpoint.ExecuteNonQueryAsync();
+                        await SwitchAsync();
+                        var fresh = await AdmitAsync("new");
+                        if (fresh.SubmissionId is null || fresh.IsReplay)
+                            throw new InvalidOperationException("Verified destination did not reopen admission.");
+                        Console.WriteLine("TX14_DESTINATION_DIVERGENCE_OR_LAG_KEPT_PAUSED_MATCHED_CHECKPOINT_RESUMED");
+
+                        async Task PublishFixtureAsync(byte[] payload)
+                        {
+                            var receipt = new TaskCompletionSource<Confirmation>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            var writer = await system.CreateRawProducer(new RawProducerConfig(next)
+                            {
+                                ConfirmHandler = result => receipt.TrySetResult(result)
+                            });
+                            try
+                            {
+                                await writer.Send(1, new Message(payload));
+                                if ((await receipt.Task.WaitAsync(timeout)).Code != ResponseCode.Ok)
+                                    throw new InvalidOperationException("Destination fixture publication was not confirmed.");
+                            }
+                            finally { await writer.Close(); }
+                        }
+                    }
                 }
                 await rotation.SwitchAsync(customer, source, next, newOwner.OriginalConfig, default);
                 try
