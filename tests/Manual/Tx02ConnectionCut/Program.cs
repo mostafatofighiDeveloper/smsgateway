@@ -7,6 +7,13 @@ if (args is ["--scheduler"])
     var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")!;
     await using var db = new Microsoft.Data.SqlClient.SqlConnection(connection);
     await db.OpenAsync();
+    await using(var guardCheck=new Microsoft.Data.SqlClient.SqlCommand("SELECT definition FROM sys.sql_modules WHERE object_id=OBJECT_ID('messaging.GuardDispatch');",db))
+    {
+        var definition=(string?)await guardCheck.ExecuteScalarAsync();
+        if(definition is null || !definition.Contains("EligibleProviderFailover",StringComparison.Ordinal)
+            || !definition.Contains("ExpiresAtUtc <= SYSUTCDATETIME()",StringComparison.Ordinal))
+            throw new InvalidOperationException("TX03 expiry or TX13 failover enforcement is missing from dispatch guard.");
+    }
     await using var query = new Microsoft.Data.SqlClient.SqlCommand("""
         SELECT TOP(1) s.CustomerId,p.Id FROM messaging.Parts p
         JOIN messaging.Messages m ON m.Id=p.MessageId JOIN messaging.Submissions s ON s.Id=m.SubmissionId
@@ -32,13 +39,24 @@ if (args is ["--scheduler"])
     {
         var scheduler=new SmsGateway.Infrastructure.SqlPartScheduler(connection);
         var due=DateTime.UtcNow.AddSeconds(3);
-        await scheduler.ScheduleAsync(customer,part,due,default);
-        await scheduler.ScheduleAsync(customer,part,due,default);
+        var expiry=due.AddSeconds(2);
+        await scheduler.ScheduleAsync(customer,part,due,expiry,default);
+        await scheduler.ScheduleAsync(customer,part,due,expiry,default);
         if((await scheduler.ReadDueAsync(customer,owner,1,1000,default)).Contains(part))
             throw new InvalidOperationException("Future part selected.");
         await Task.Delay(3200);
         if(!(await scheduler.ReadDueAsync(customer,owner,1,1000,default)).Contains(part))
             throw new InvalidOperationException("Due part absent.");
+        await Task.Delay(2100);
+        if((await scheduler.ReadDueAsync(customer,owner,1,1000,default)).Contains(part))
+            throw new InvalidOperationException("Expired part selected.");
+        try
+        {
+            await new SmsGateway.Infrastructure.SqlSubmitResultStore(connection).ClaimAsync(
+                new SmsGateway.Domain.SendAttempt(Guid.NewGuid(),part,1,1),1,"scheduler-fixture",owner,default);
+            throw new InvalidOperationException("Expired part was claimable.");
+        }
+        catch(Microsoft.Data.SqlClient.SqlException error) when(error.Number==51069) { }
         await using var intent=new Microsoft.Data.SqlClient.SqlCommand("""
             INSERT messaging.SendAttempts(AttemptId,PartId,AttemptNo,ProviderAccount,Epoch,State,IntentRecordedAt)
             VALUES(@attempt,@part,1,'scheduler-fixture',1,'Ambiguous',SYSUTCDATETIME());
@@ -53,7 +71,7 @@ if (args is ["--scheduler"])
             intent.CommandText="DELETE messaging.SendAttempts WHERE AttemptId=@attempt;";
             await intent.ExecuteNonQueryAsync();
         }
-        Console.WriteLine("SCHEDULER_FUTURE_DUE_REPLAY_AND_AMBIGUOUS_EXCLUSION_PASSED");
+        Console.WriteLine("SCHEDULER_FUTURE_DUE_EXPIRY_GUARD_REPLAY_AND_AMBIGUOUS_EXCLUSION_PASSED");
     }
     finally
     {

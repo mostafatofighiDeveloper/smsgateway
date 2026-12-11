@@ -90,10 +90,15 @@ public sealed class ProviderFailover : Migration
                 SELECT CAST(1 AS bit);
             END;
             """);
+        migrationBuilder.Sql(GuardWithFailover());
+    }
+
+    internal static string GuardWithFailover()
+    {
         const string anchor = "DECLARE @now datetime2(3) = SYSUTCDATETIME();";
         var guard = CancelUnsentParts.GuardWithCancellation();
         if (!guard.Contains(anchor, StringComparison.Ordinal)) throw new InvalidOperationException("Dispatch guard anchor missing.");
-        migrationBuilder.Sql(guard.Replace(anchor, """
+        return guard.Replace(anchor, """
             IF @Number > 1 AND EXISTS (
                 SELECT 1 FROM messaging.SendAttempts a LEFT JOIN messaging.DispatchClaims c ON c.AttemptId = a.AttemptId
                 WHERE a.PartId = @Part AND a.AttemptNo = @Number - 1
@@ -107,7 +112,7 @@ public sealed class ProviderFailover : Migration
                       AND d.TargetProvider = @Provider AND d.TargetProviderId = @ProviderId AND d.OwnerId = @Owner AND d.Epoch = @Epoch)
                     THROW 51097, 'A current eligible provider failover decision is required', 1;
             END;
-            """ + "\n" + anchor, StringComparison.Ordinal));
+            """ + "\n" + anchor, StringComparison.Ordinal);
     }
 
     protected override void Down(MigrationBuilder migrationBuilder) =>

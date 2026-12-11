@@ -1,0 +1,72 @@
+using Microsoft.Data.SqlClient;
+using SmsGateway.Application;
+using SmsGateway.Domain;
+using SmsGateway.Infrastructure;
+
+namespace SmsGateway.Api;
+
+public sealed record DispatchSchedulingOptions(string Sql, long CustomerId, Guid OwnerId, long Epoch,
+    long ProviderAccountId, string ProviderAccount, Uri Endpoint, string Token, int BatchSize, int PollMilliseconds);
+
+public static class DispatchSchedulingHosting
+{
+    public static IServiceCollection AddDispatchScheduling(this IServiceCollection services, IConfiguration configuration)
+    {
+        var section = configuration.GetSection("DispatchScheduling");
+        if (!section.GetValue<bool>("Enabled")) return services;
+        var options = new DispatchSchedulingOptions(
+            configuration.GetConnectionString("SmsGateway") ?? throw new InvalidOperationException("Dispatch SQL is required."),
+            section.GetValue<long>("CustomerId"), section.GetValue<Guid>("OwnerId"), section.GetValue<long>("Epoch"),
+            section.GetValue<long>("ProviderAccountId"), section["ProviderAccount"] ?? "",
+            Uri.TryCreate(section["Endpoint"], UriKind.Absolute, out var endpoint) ? endpoint : throw new InvalidOperationException("Dispatch endpoint is required."),
+            section["Token"] ?? "", section.GetValue<int>("BatchSize"), section.GetValue<int>("PollMilliseconds"));
+        if (options.CustomerId <= 0 || options.OwnerId == Guid.Empty || options.Epoch <= 0 || options.ProviderAccountId <= 0
+            || string.IsNullOrWhiteSpace(options.ProviderAccount) || options.ProviderAccount.Length > 128
+            || options.BatchSize is < 1 or > 100 || options.PollMilliseconds is < 100 or > 60_000)
+            throw new InvalidOperationException("Dispatch scope and bounds are invalid.");
+        // The adapter validates loopback, token and exact /submit path before the worker starts.
+        using (new IisSimulatorSubmitter(options.Endpoint, options.Token, options.ProviderAccountId)) { }
+        services.AddSingleton(options);
+        services.AddHostedService<DispatchSchedulingWorker>();
+        return services;
+    }
+}
+
+internal sealed class DispatchSchedulingWorker(DispatchSchedulingOptions options, ILogger<DispatchSchedulingWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var schedule = new SqlPartScheduler(options.Sql);
+        var store = new SqlSubmitResultStore(options.Sql);
+        using var provider = new IisSimulatorSubmitter(options.Endpoint, options.Token, options.ProviderAccountId);
+        var processor = new SubmitResultProcessor(store, provider);
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                var due = await schedule.ReadDueAsync(options.CustomerId, options.OwnerId, options.Epoch,
+                    options.BatchSize, stoppingToken);
+                foreach (var partId in due)
+                {
+                    stoppingToken.ThrowIfCancellationRequested();
+                    var attempt = new SendAttempt(Guid.NewGuid(), partId, options.ProviderAccountId, options.Epoch);
+                    try
+                    {
+                        if (!await store.ClaimAsync(attempt, 1, options.ProviderAccount, options.OwnerId, stoppingToken))
+                            continue;
+                        await processor.SubmitAsync(attempt, 1, options.ProviderAccount, options.OwnerId, stoppingToken);
+                    }
+                    catch (SqlException error) when (error.Number is 51069 or 51080 or 51084 or 51085 or 51086)
+                    {
+                        logger.LogInformation("Dispatch candidate {PartId} became ineligible ({Number}).", partId, error.Number);
+                    }
+                }
+            }
+            catch (SqlException error)
+            {
+                logger.LogWarning("Dispatch scheduler SQL unavailable ({Number}); retrying.", error.Number);
+            }
+            await Task.Delay(options.PollMilliseconds, stoppingToken);
+        }
+    }
+}

@@ -6,9 +6,14 @@ namespace SmsGateway.Infrastructure;
 public sealed class SqlPartScheduler(string connectionString)
 {
     public async Task ScheduleAsync(long customer, long part, DateTime notBeforeUtc, CancellationToken token)
+        => await ScheduleAsync(customer, part, notBeforeUtc, null, token);
+
+    public async Task ScheduleAsync(long customer, long part, DateTime notBeforeUtc, DateTime? expiresAtUtc, CancellationToken token)
     {
         if (customer <= 0 || part <= 0 || notBeforeUtc.Kind != DateTimeKind.Utc)
             throw new ArgumentException("A customer, part and UTC schedule are required.");
+        if (expiresAtUtc is { } expiry && (expiry.Kind != DateTimeKind.Utc || expiry <= notBeforeUtc))
+            throw new ArgumentException("Expiry must be UTC and later than the send time.");
         await using var db = new SqlConnection(connectionString);
         await db.OpenAsync(token);
         await using var command = new SqlCommand("""
@@ -20,7 +25,8 @@ public sealed class SqlPartScheduler(string connectionString)
                 THROW 51087, 'Part not found', 1;
             IF EXISTS (SELECT 1 FROM messaging.PartSchedules WHERE PartId=@part)
             BEGIN
-                IF NOT EXISTS (SELECT 1 FROM messaging.PartSchedules WHERE PartId=@part AND NotBeforeUtc=@due)
+                IF NOT EXISTS (SELECT 1 FROM messaging.PartSchedules WHERE PartId=@part AND NotBeforeUtc=@due
+                    AND ((ExpiresAtUtc IS NULL AND @expiry IS NULL) OR ExpiresAtUtc=@expiry))
                     THROW 51080, 'Schedule identity conflicts', 1;
             END
             ELSE
@@ -28,7 +34,7 @@ public sealed class SqlPartScheduler(string connectionString)
                 IF EXISTS (SELECT 1 FROM messaging.DispatchClaims WHERE PartId=@part)
                     OR EXISTS (SELECT 1 FROM messaging.SendAttempts WHERE PartId=@part)
                     THROW 51084, 'Dispatch already started', 1;
-                INSERT messaging.PartSchedules(PartId,NotBeforeUtc) VALUES(@part,@due);
+                INSERT messaging.PartSchedules(PartId,NotBeforeUtc,ExpiresAtUtc) VALUES(@part,@due,@expiry);
             END;
             COMMIT;
             """, db);
@@ -37,6 +43,9 @@ public sealed class SqlPartScheduler(string connectionString)
         var dueParameter = command.Parameters.Add("@due", SqlDbType.DateTime2);
         dueParameter.Scale = 3;
         dueParameter.Value = notBeforeUtc;
+        var expiryParameter = command.Parameters.Add("@expiry", SqlDbType.DateTime2);
+        expiryParameter.Scale = 3;
+        expiryParameter.Value = (object?)expiresAtUtc ?? DBNull.Value;
         await command.ExecuteNonQueryAsync(token);
     }
 
@@ -53,7 +62,8 @@ public sealed class SqlPartScheduler(string connectionString)
             JOIN messaging.DispatchOwners owner ON owner.CustomerId=s.CustomerId
             LEFT JOIN messaging.PartSchedules schedule ON schedule.PartId=p.Id
             WHERE s.CustomerId=@customer AND owner.OwnerId=@owner AND owner.Epoch=@epoch
-                AND (schedule.PartId IS NULL OR schedule.NotBeforeUtc<=SYSUTCDATETIME())
+                AND (schedule.PartId IS NULL OR (schedule.NotBeforeUtc<=SYSUTCDATETIME()
+                    AND (schedule.ExpiresAtUtc IS NULL OR schedule.ExpiresAtUtc>SYSUTCDATETIME())))
                 AND EXISTS (SELECT 1 FROM integration.OutboxEvents o JOIN integration.PublicationConfirmations c
                     ON c.EventId=o.EventId AND c.ConfirmedAt=o.PublishedAt
                     WHERE o.SubmissionId=s.Id AND o.EventType='AdmissionRecorded')

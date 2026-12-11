@@ -7,6 +7,7 @@ builder.Services.AddTx02Relay(builder.Configuration);
 builder.Services.AddTx14Materializer(builder.Configuration);
 builder.Services.AddTx14ByteMonitor(builder.Configuration);
 builder.Services.AddDlrProcessing(builder.Configuration);
+builder.Services.AddDispatchScheduling(builder.Configuration);
 if (builder.Configuration.GetValue<bool>("Settlement:Enabled"))
 {
     builder.Services.AddSingleton(new SqlSettlementPump(builder.Configuration.GetConnectionString("SmsGateway")
