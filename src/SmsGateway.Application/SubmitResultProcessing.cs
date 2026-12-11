@@ -15,7 +15,7 @@ public interface ISmsSubmitter
 
 public interface ISubmitResultStore
 {
-    Task<bool> RecordIntentAsync(SendAttempt attempt, int attemptNo, string providerAccount, CancellationToken token);
+    Task<bool> RecordIntentAsync(SendAttempt attempt, int attemptNo, string providerAccount, Guid ownerId, CancellationToken token);
     Task<bool> RecordResultAsync(Guid attemptId, SubmitResult result, CancellationToken token);
     Task<SubmitResult?> FindResultAsync(Guid attemptId, CancellationToken token);
 }
@@ -23,10 +23,10 @@ public interface ISubmitResultStore
 /// <summary>Persists TX05 before the provider call and TX06 before exposing acceptance or correlation.</summary>
 public sealed class SubmitResultProcessor(ISubmitResultStore store, ISmsSubmitter submitter)
 {
-    public async Task<SubmitResult> SubmitAsync(SendAttempt attempt, int attemptNo, string providerAccount,
+    public async Task<SubmitResult> SubmitAsync(SendAttempt attempt, int attemptNo, string providerAccount, Guid ownerId,
         CancellationToken token)
     {
-        if (!await store.RecordIntentAsync(attempt, attemptNo, providerAccount, token))
+        if (!await store.RecordIntentAsync(attempt, attemptNo, providerAccount, ownerId, token))
         {
             var existing = await store.FindResultAsync(attempt.Id, token);
             return existing ?? throw new InvalidOperationException(

@@ -34,7 +34,9 @@ var queue = "smsgateway-dlr-correlation-" + run.ToString("N");
 var provider = "simulator-" + run.ToString("N");
 var external1 = "ext-1-" + run.ToString("N");
 var external2 = "ext-2-" + run.ToString("N");
-var partIds = new long[2];
+var partIds = new long[6];
+var owner = Guid.NewGuid();
+var admissionEvent = Guid.NewGuid();
 long tenantId = 0, customerId = 0, submissionId = 0, messageId = 0;
 await using var sql = new SqlConnection(connectionString);
 await sql.OpenAsync(token);
@@ -49,20 +51,25 @@ await using (var fixture = new SqlCommand("""
     INSERT messaging.Messages(SubmissionId, Recipient) VALUES (@submission, '+12025550123');
     DECLARE @message bigint = SCOPE_IDENTITY();
     INSERT messaging.Parts(MessageId, Ordinal, Encoding, Payload)
-        VALUES (@message, 1, 0, 0x41), (@message, 2, 0, 0x42);
-    SELECT @tenant, @customer, @submission, @message,
-        (SELECT Id FROM messaging.Parts WHERE MessageId = @message AND Ordinal = 1),
-        (SELECT Id FROM messaging.Parts WHERE MessageId = @message AND Ordinal = 2);
+        SELECT @message, n, 0, 0x41 FROM (VALUES (1),(2),(3),(4),(5),(6)) v(n);
+    INSERT messaging.DispatchOwners VALUES (@customer, @owner, 1);
+    SELECT @tenant, @customer, @submission, @message, Id
+    FROM messaging.Parts WHERE MessageId = @message ORDER BY Ordinal;
     """, sql))
 {
     fixture.Parameters.Add("@code", SqlDbType.VarChar, 64).Value = provider;
+    fixture.Parameters.Add("@owner", SqlDbType.UniqueIdentifier).Value = owner;
     await using var row = await fixture.ExecuteReaderAsync(token);
     if (!await row.ReadAsync(token)) throw new InvalidOperationException("The DLR fixture was not created.");
     tenantId = row.GetInt64(0); customerId = row.GetInt64(1);
     submissionId = row.GetInt64(2); messageId = row.GetInt64(3);
-    partIds[0] = row.GetInt64(4); partIds[1] = row.GetInt64(5);
+    for (var index = 0; index < partIds.Length; index++)
+    {
+        partIds[index] = row.GetInt64(4);
+        if (index + 1 < partIds.Length && !await row.ReadAsync(token))
+            throw new InvalidOperationException("Missing fixture part.");
+    }
 }
-var attempts = new[] { new SendAttempt(Guid.NewGuid(), partIds[0], 1, 1), new SendAttempt(Guid.NewGuid(), partIds[1], 1, 1) };
 var factory = new ConnectionFactory { HostName = "127.0.0.1", Port = rabbitPort, UserName = user, Password = password };
 await using var broker = await factory.CreateConnectionAsync(token);
 await using var setup = await broker.CreateChannelAsync(cancellationToken: token);
@@ -72,6 +79,9 @@ var processor = new SqlDlrProcessor(connectionString);
 var results = new SqlSubmitResultStore(connectionString);
 try
 {
+    owner = await DispatchGuardScenario.RunAsync(sql, results, customerId, submissionId, partIds, owner, provider,
+        admissionEvent, token);
+    var attempts = partIds.Select(part => new SendAttempt(Guid.NewGuid(), part, 1, 2)).ToArray();
     await using var ingress = await QuorumDlrIngress.OpenAsync(broker, queue, token);
     DlrReceipt NewReceipt(string external, string eventId, string outcome)
     {
@@ -94,8 +104,9 @@ try
 
     var simulator = new SimulatedSubmitter(external1);
     var submit = new SubmitResultProcessor(results, simulator);
-    var first = await submit.SubmitAsync(attempts[0], 1, provider, token);
-    var replay = await submit.SubmitAsync(attempts[0], 1, provider, token);
+    await results.ClaimAsync(attempts[0], 1, provider, owner, token);
+    var first = await submit.SubmitAsync(attempts[0], 1, provider, owner, token);
+    var replay = await submit.SubmitAsync(attempts[0], 1, provider, owner, token);
     if (simulator.Calls != 1 || first.ResultEventId != replay.ResultEventId
         || await results.RecordResultAsync(attempts[0].Id, first, token))
         throw new InvalidOperationException("TX06 durable result insert/replay was incorrect.");
@@ -130,7 +141,8 @@ try
     await RequireAsync(terminalConflict.ReceiptId, "Quarantined", 1, 1, 1);
     Console.WriteLine("DUPLICATE_AND_CONFLICT_NO_EXTRA_EFFECT");
 
-    await results.RecordIntentAsync(attempts[1], 1, provider, token);
+    await results.ClaimAsync(attempts[1], 1, provider, owner, token);
+    await results.RecordIntentAsync(attempts[1], 1, provider, owner, token);
     await results.RecordResultAsync(attempts[1].Id,
         new SubmitResult(Guid.NewGuid(), AttemptState.Accepted, external2, "second-accepted"u8.ToArray()), token);
     var postCommit = NewReceipt(external2, "provider-event-3", "Delivered");
@@ -149,14 +161,14 @@ try
     await ConsumeAsync();
     await RequireAsync(postCommit.ReceiptId, "Linked", 2, 2, 2);
     Console.WriteLine("SQL_COMMIT_BEFORE_BROKER_ACK_REPLAY_NO_DUPLICATE_EFFECT");
-    var reused = new SendAttempt(Guid.NewGuid(), partIds[0], 2, 1);
-    await new SubmitResultProcessor(results, new SimulatedSubmitter(external1)).SubmitAsync(reused, 2, provider, token);
+    await results.ClaimAsync(attempts[2], 1, provider, owner, token);
+    await new SubmitResultProcessor(results, new SimulatedSubmitter(external1)).SubmitAsync(attempts[2], 1, provider, owner, token);
     var ambiguous = NewReceipt(external1, "reused-external", "Delivered");
     await ingress.AcceptAsync(ambiguous, token);
     await ConsumeAsync();
     await RequireAsync(ambiguous.ReceiptId, "Quarantined", 2, 2, 2);
 
-    await VerifyHostedWorkerAsync(connectionString, user, password, rabbitPort, broker, provider, partIds[1], token);
+    await VerifyHostedWorkerAsync(connectionString, user, password, rabbitPort, broker, provider, attempts[3], owner, token);
     Console.WriteLine("DLR_HOST_EXPLICITLY_ENABLED_AND_PROCESSED_CONFIRMED_QUEUE_MESSAGE");
 
     await using var empty = await broker.CreateChannelAsync(cancellationToken: token);
@@ -169,22 +181,28 @@ finally
     await using var cleanup = new SqlCommand("""
         DELETE integration.DlrQuarantine WHERE ReceiptId IN
             (SELECT ReceiptId FROM integration.InboundReceipts WHERE ProviderAccount = @provider);
-        DELETE customer.DlrFinancialReviewIntents WHERE PartId IN (@part1, @part2);
-        DELETE integration.PartDeliveryStates WHERE PartId IN (@part1, @part2);
+        DELETE f FROM customer.DlrFinancialReviewIntents f JOIN messaging.Parts p ON p.Id = f.PartId WHERE p.MessageId = @message;
+        DELETE d FROM integration.PartDeliveryStates d JOIN messaging.Parts p ON p.Id = d.PartId WHERE p.MessageId = @message;
         DELETE integration.DlrSemanticEvents WHERE ProviderAccount = @provider;
         DELETE integration.InboundReceipts WHERE ProviderAccount = @provider;
         DELETE integration.ProviderAttemptCorrelations WHERE ProviderAccount = @provider;
         DELETE messaging.SubmitResults WHERE AttemptId IN (SELECT AttemptId FROM messaging.SendAttempts WHERE ProviderAccount = @provider);
         DELETE messaging.SendAttempts WHERE ProviderAccount = @provider;
-        DELETE messaging.Parts WHERE MessageId = @message;
-        DELETE messaging.Messages WHERE Id = @message;
-        DELETE messaging.Submissions WHERE Id = @submission;
-        DELETE customer.Customers WHERE Id = @customer;
-        DELETE customer.Tenants WHERE Id = @tenant;
+        DELETE c FROM messaging.DispatchClaims c JOIN messaging.Parts p ON p.Id = c.PartId WHERE p.MessageId = @message;
+        DELETE messaging.DispatchOwners WHERE CustomerId = @customer;
+        DELETE integration.PublicationConfirmations WHERE EventId = @event;
+        DELETE integration.OutboxEvents WHERE EventId = @event;
+        IF NOT EXISTS (SELECT 1 FROM messaging.AdmissionReservations WHERE SubmissionId = @submission)
+        BEGIN
+            DELETE messaging.Parts WHERE MessageId = @message;
+            DELETE messaging.Messages WHERE Id = @message;
+            DELETE messaging.Submissions WHERE Id = @submission;
+            DELETE customer.Customers WHERE Id = @customer;
+            DELETE customer.Tenants WHERE Id = @tenant;
+        END;
         """, sql);
     cleanup.Parameters.Add("@provider", SqlDbType.VarChar, 128).Value = provider;
-    cleanup.Parameters.Add("@part1", SqlDbType.BigInt).Value = partIds[0];
-    cleanup.Parameters.Add("@part2", SqlDbType.BigInt).Value = partIds[1];
+    cleanup.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = admissionEvent;
     cleanup.Parameters.Add("@message", SqlDbType.BigInt).Value = messageId;
     cleanup.Parameters.Add("@submission", SqlDbType.BigInt).Value = submissionId;
     cleanup.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
@@ -211,12 +229,12 @@ async Task RequireAsync(Guid receiptId, string state, int events, int projection
     await using var row = await query.ExecuteReaderAsync(token);
     if (!await row.ReadAsync(token) || row.GetString(0) != state || row.GetInt32(1) != events
         || row.GetInt32(2) != projections || row.GetInt32(3) != intents
-        || row.GetInt32(4) != (state == "Quarantined" ? 1 : 0) || row.GetInt32(5) != 0)
+        || row.GetInt32(4) != (state == "Quarantined" ? 1 : 0) || row.GetInt32(5) != 2)
         throw new InvalidOperationException("TX08 SQL effect counts or state changed unexpectedly.");
 }
 
 static async Task VerifyHostedWorkerAsync(string connectionString, string user, string password, int rabbitPort,
-    IConnection broker, string provider, long partId, CancellationToken token)
+    IConnection broker, string provider, SendAttempt attempt, Guid owner, CancellationToken token)
 {
     var queue = "smsgateway-dlr-hosted-test-" + Guid.NewGuid().ToString("N");
     var receipt = new DlrReceipt(Guid.NewGuid(), provider, """{"externalId":"host-external","providerEventId":"host-event","outcome":"Delivered"}"""u8.ToArray(), DateTime.UtcNow);
@@ -279,8 +297,10 @@ static async Task VerifyHostedWorkerAsync(string connectionString, string user, 
         if (ack.StatusCode != HttpStatusCode.NoContent)
             throw new InvalidOperationException("Authenticated DLR was not acknowledged.");
         await WaitForStateAsync("PendingCorrelation");
-        var submitter = new SubmitResultProcessor(new SqlSubmitResultStore(connectionString), new SimulatedSubmitter("host-external"));
-        await submitter.SubmitAsync(new SendAttempt(Guid.NewGuid(), partId, 1, 1), 2, provider, token);
+        var store = new SqlSubmitResultStore(connectionString);
+        var submitter = new SubmitResultProcessor(store, new SimulatedSubmitter("host-external"));
+        await store.ClaimAsync(attempt, 1, provider, owner, token);
+        await submitter.SubmitAsync(attempt, 1, provider, owner, token);
         await WaitForStateAsync("Linked");
 
         var missingBuilder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });

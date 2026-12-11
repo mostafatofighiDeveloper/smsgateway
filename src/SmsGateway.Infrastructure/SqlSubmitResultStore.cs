@@ -10,40 +10,35 @@ namespace SmsGateway.Infrastructure;
 /// <summary>Persists stable TX05 intent and immutable TX06 result; only accepted evidence creates DLR correlation.</summary>
 public sealed class SqlSubmitResultStore(string connectionString) : ISubmitResultStore
 {
-    public async Task<bool> RecordIntentAsync(SendAttempt attempt, int attemptNo, string providerAccount,
-        CancellationToken token)
+    public Task<bool> ClaimAsync(SendAttempt attempt, int attemptNo, string providerAccount, Guid ownerId,
+        CancellationToken token) => GuardAsync(attempt, attemptNo, providerAccount, ownerId, false, token);
+
+    public Task<bool> RecordIntentAsync(SendAttempt attempt, int attemptNo, string providerAccount, Guid ownerId,
+        CancellationToken token) => GuardAsync(attempt, attemptNo, providerAccount, ownerId, true, token);
+
+    private async Task<bool> GuardAsync(SendAttempt attempt, int attemptNo, string providerAccount, Guid ownerId,
+        bool recordIntent, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(attempt);
         ValidateProvider(providerAccount);
         if (attemptNo <= 0) throw new ArgumentOutOfRangeException(nameof(attemptNo));
+        if (ownerId == Guid.Empty) throw new ArgumentException("Dispatch owner is required.", nameof(ownerId));
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(token);
-        try
+        await using var command = new SqlCommand("messaging.GuardDispatch", connection)
         {
-            await using var command = new SqlCommand("""
-                INSERT messaging.SendAttempts (AttemptId, PartId, AttemptNo, ProviderAccount, Epoch, State, IntentRecordedAt)
-                VALUES (@attempt, @part, @number, @provider, @epoch, 'IntentRecorded', SYSUTCDATETIME());
-                """, connection);
-            command.Parameters.Add("@attempt", SqlDbType.UniqueIdentifier).Value = attempt.Id;
-            command.Parameters.Add("@part", SqlDbType.BigInt).Value = attempt.PartId;
-            command.Parameters.Add("@number", SqlDbType.Int).Value = attemptNo;
-            command.Parameters.Add("@provider", SqlDbType.VarChar, 128).Value = providerAccount;
-            command.Parameters.Add("@epoch", SqlDbType.BigInt).Value = attempt.Epoch;
-            await command.ExecuteNonQueryAsync(token);
-            return true;
-        }
-        catch (SqlException error) when (error.Number is 2601 or 2627)
-        {
-            await using var check = new SqlCommand("""
-                SELECT PartId, AttemptNo, ProviderAccount, Epoch FROM messaging.SendAttempts WHERE AttemptId = @attempt;
-                """, connection);
-            check.Parameters.Add("@attempt", SqlDbType.UniqueIdentifier).Value = attempt.Id;
-            await using var row = await check.ExecuteReaderAsync(token);
-            if (!await row.ReadAsync(token) || row.GetInt64(0) != attempt.PartId || row.GetInt32(1) != attemptNo
-                || row.GetString(2) != providerAccount || row.GetInt64(3) != attempt.Epoch)
-                throw new InvalidDataException("Conflicting TX05 durable intent.");
-            return false;
-        }
+            CommandType = CommandType.StoredProcedure
+        };
+        command.Parameters.Add("@Attempt", SqlDbType.UniqueIdentifier).Value = attempt.Id;
+        command.Parameters.Add("@Part", SqlDbType.BigInt).Value = attempt.PartId;
+        command.Parameters.Add("@Number", SqlDbType.Int).Value = attemptNo;
+        command.Parameters.Add("@ProviderId", SqlDbType.BigInt).Value = attempt.ProviderAccountId;
+        command.Parameters.Add("@Provider", SqlDbType.VarChar, 128).Value = providerAccount;
+        command.Parameters.Add("@Owner", SqlDbType.UniqueIdentifier).Value = ownerId;
+        command.Parameters.Add("@Epoch", SqlDbType.BigInt).Value = attempt.Epoch;
+        command.Parameters.Add("@RecordIntent", SqlDbType.Bit).Value = recordIntent;
+        return await command.ExecuteScalarAsync(token) is bool result
+            ? result : throw new InvalidDataException("Dispatch guard did not return a decision.");
     }
 
     public async Task<SubmitResult?> FindResultAsync(Guid attemptId, CancellationToken token)
