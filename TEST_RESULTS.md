@@ -4,6 +4,8 @@
 
 هر سه بستهٔ شبیه‌ساز روی Kestrel و سپس روی IIS، بازپخش درخواست، تأیید DLR و ثبت SQL را گذراندند. [گزارش شبیه‌ساز](PROVIDER_SIMULATOR_REPORT.md).
 
+آزمون انتهابه‌انتها با سه سایت IIS، intent پایدار، پذیرش TX06، گذار همان DLR از PendingCorrelation به Linked و بازپخش بدون درخواست HTTP یا اثر SQL اضافه را تأیید کرد. [گزارش ارسال و DLR](IIS_DISPATCH_E2E_REPORT.md).
+
 چهار رقابت TX12 با claim و intent روی SQL توسعه موفق شدند. چهار آزادسازی TX10، هشت سطر دفتر کل متوازن و اعتبار نهایی ۹۸ ثبت شد. [گزارش لغو](TX12_TX10_CANCELLATION_REPORT.md).
 
 آزمون SQL توسعه برای TX04/TX05 و رگرسیون RabbitMQ DLR موفق شدند. بازپخش نتیجهٔ مبهم با یک بار فراخوانی شبیه‌ساز به همان نتیجهٔ پایدار رسید. [گزارش TX04/TX05](TX04_TX05_DISPATCH_REPORT.md).
