@@ -66,6 +66,11 @@ await using (var rows = await seed.ExecuteReaderAsync(token))
     }
 }
 if (attempts.Count != 6) throw new InvalidOperationException("Incomplete SQL fixture.");
+if (args is ["--failover"])
+{
+    await ProviderFailoverScenario.RunAsync(connectionString, sql, customer, owner, provider, attempts, token);
+    return;
+}
 
 SqlCommand CancelCommand(SqlConnection connection, SendAttempt attempt, Guid op, SqlTransaction? transaction = null)
 {

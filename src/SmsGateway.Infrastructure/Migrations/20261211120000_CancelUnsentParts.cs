@@ -110,15 +110,20 @@ public sealed class CancelUnsentParts : Migration
             END;
             """);
 
+        migrationBuilder.Sql(GuardWithCancellation());
+    }
+
+    internal static string GuardWithCancellation()
+    {
         const string guardAnchor = "IF NOT EXISTS (SELECT 1 FROM messaging.DispatchOwners WITH (UPDLOCK, HOLDLOCK)";
         var previous = DispatchClaims.GuardDispatchDefinition;
         if (!previous.Contains(guardAnchor, StringComparison.Ordinal))
             throw new InvalidOperationException("Could not locate the dispatch guard.");
-        migrationBuilder.Sql(previous.Replace(guardAnchor, """
+        return previous.Replace(guardAnchor, """
             IF EXISTS (SELECT 1 FROM messaging.PartCancellationRequests WHERE PartId = @Part AND Outcome = 0)
                 THROW 51086, 'Part is cancelled', 1;
 
-            """ + guardAnchor, StringComparison.Ordinal));
+            """ + guardAnchor, StringComparison.Ordinal);
     }
 
     protected override void Down(MigrationBuilder migrationBuilder)
