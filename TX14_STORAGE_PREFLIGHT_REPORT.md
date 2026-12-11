@@ -50,3 +50,15 @@ Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد 
 - `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
 
 آزمون، append تأییدشده پیش از بررسی نهایی را پوشش می‌دهد. رقابت با اپراتور ممتاز، انتشار تأییدنشدهٔ درحال‌پرواز و خرابی روی میزبان‌های مستقل در این آزمون پوشش ندارند.
+
+## بازگرداندن مجوز انتشار پس از commit
+
+در cutover، SQL مسیر مقصد را همراه با مدرک پایدار درخواست مجوز به‌صورت اتمیک ثبت می‌کند. مسیر همچنان متوقف است. تراکنش بازیابی جداگانه مدرک commit را از SQL می‌خواند و نسل، incarnation، گره و مسیر فعلی را تطبیق می‌دهد. فقط پس از این مرحله، RabbitMQ می‌تواند مجوز نوشتن محدود به Stream مقصد را به حساب همان نسل بدهد. مجوز ایجاد یا تغییر منابع همچنان بسته است. پس از خواندن و تأیید مجوز و تطبیق دوبارهٔ انتهای تاریخچه، ثبت تکمیل و بازشدن پذیرش در یک تراکنش SQL انجام می‌شوند.
+
+در صورت پاسخ نامشخص پس از cutover، `ResumeDestinationPublishingAsync` را با همان مشتری، مالک مقصد و پیکربندی Stream اجرا کنید. اگر مجوز از قبل دقیقاً اعمال شده باشد، اجرای دوباره آن را از RabbitMQ می‌خواند و درخواست تغییر دیگری نمی‌فرستد. اگر مدرک SQL پیدا نشود، جریان هیچ درخواست مجوزی صادر نمی‌کند. گردش عادی تا پایان درخواست معوق نمی‌تواند مسیر را باز کند.
+
+- `dotnet ef database update --project src/SmsGateway.Infrastructure --configuration Release` مایگریشن `20261211220000_StorageCutoverPublisherGrants` را روی SQL توسعه اعمال کرد. اجرای دوباره با `--no-build` تغییری اعمال نکرد.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-destination` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای، TCP محلی درخواست مدیریت را یک بار پیش از فرستادن PUT به RabbitMQ و یک بار بعد از دریافت پاسخ موفق RabbitMQ و پیش از تحویل پاسخ به درخواست‌کننده قطع کرد. در حالت اول، مجوز فقط‌خواندنی ماند. در حالت دوم، مجوز دقیق اعمال شد و SQL همچنان پذیرش را بسته نگه داشت. بازیابی بدون تکرار PUT وضعیت را تکمیل کرد، ناشر مقصد توانست در همان Stream ثبت شود و درخواست تازه پذیرفته شد.
+- حالت‌های `--tx14-dirty-tail` و `--sql-stream-rotation` با همان فرمان موفق شدند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
+
+آزمون به اتصال HTTP درخواست مدیریتی محدود بود. انتشار اولین Outbox پس از cutover، راه‌اندازی دوبارهٔ RabbitMQ و خرابی چندمیزبانه پوشش این آزمون نبودند.

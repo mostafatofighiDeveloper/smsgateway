@@ -81,6 +81,28 @@ public sealed class RabbitMqPublisherHandoff(HttpClient management)
 
     public static string StreamPattern(string stream) => $"\\A{Regex.Escape(stream)}\\z";
 
+    internal async Task GrantDestinationPublishingAsync(ActiveStreamPublisher destination, string expectedNode,
+        CancellationToken token)
+    {
+        var owner = OwnerUser(destination.ScopeId, destination.Generation);
+        var pattern = StreamPattern(destination.Stream);
+        if (await ReadSingleRunningNodeAsync(token) != expectedNode)
+            throw new InvalidOperationException("The broker node differs from the committed TX14 cutover.");
+        await RequireUntaggedUserAsync(owner, token);
+        if (!await HasOnlyStreamPermissionAsync(owner, destination.VirtualHost, pattern, token))
+        {
+            if (await VerifyDestinationWriteFenceAsync(destination, token) != expectedNode)
+                throw new InvalidOperationException("The destination node changed during grant preparation.");
+            using var grant = await management.PutAsJsonAsync(
+                $"api/permissions/{Uri.EscapeDataString(destination.VirtualHost)}/{owner}",
+                new { configure = Denied, write = pattern, read = pattern }, token);
+            grant.EnsureSuccessStatusCode();
+        }
+        if (!await HasOnlyStreamPermissionAsync(owner, destination.VirtualHost, pattern, token)
+            || await ReadSingleRunningNodeAsync(token) != expectedNode)
+            throw new InvalidOperationException("RabbitMQ did not verify the committed TX14 publisher grant.");
+    }
+
     internal async Task<string> VerifyDestinationWriteFenceAsync(ActiveStreamPublisher destination, CancellationToken token)
     {
         var node = await ReadSingleRunningNodeAsync(token);

@@ -51,10 +51,90 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
                 throw new InvalidOperationException("The destination node changed during TX14 preflight.");
             await reader.VerifyLastUserOffsetAsync(authority.Stream, expectedWatermark + 1, token);
             await new StreamRouteRotation(connectionString).SwitchVerifiedAsync(customerId, source, destination,
-                authority, result.Evidence, token);
+                authority, result.Evidence, destinationNode, token);
         }
         finally { await broker.Close(); }
+        await CompleteDestinationGrantAsync(customerId, destination, destinationBroker, token);
         return result.Evidence;
+    }
+
+    /// <summary>Completes a committed TX14 cutover after an uncertain or interrupted broker response.</summary>
+    public async Task ResumeDestinationPublishingAsync(long customerId, string destination,
+        StreamSystemConfig destinationBroker, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(customerId);
+        await using var producerLock = await new SqlPublishingIdStore(connectionString).AcquireProducerAsync(destination, token);
+        await CompleteDestinationGrantAsync(customerId, destination, destinationBroker, token);
+    }
+
+    private async Task CompleteDestinationGrantAsync(long customerId, string destination,
+        StreamSystemConfig destinationBroker, CancellationToken token)
+    {
+        await using var sql = new SqlConnection(connectionString);
+        await sql.OpenAsync(token);
+        await using var tx = (SqlTransaction)await sql.BeginTransactionAsync(IsolationLevel.Serializable, token);
+        await using var read = new SqlCommand("""
+            SELECT authority.ScopeId, authority.VirtualHost, authority.StreamName, stream.Incarnation,
+                authority.Generation, grantRecord.BrokerNode, grantRecord.ConfirmedOffset, grantRecord.PublishingEnabledAt
+            FROM integration.AdmissionPublisherRoutes route WITH (UPDLOCK, HOLDLOCK)
+            JOIN integration.StreamPublisherAuthorities authority WITH (HOLDLOCK) ON authority.ProducerName = route.ProducerName
+            JOIN integration.StreamIncarnations stream WITH (HOLDLOCK) ON stream.ProducerName = route.ProducerName
+            JOIN integration.StorageCutoverPublisherGrants grantRecord WITH (UPDLOCK, HOLDLOCK)
+                ON grantRecord.DestinationIncarnation = stream.Incarnation AND grantRecord.CustomerId = route.CustomerId
+                    AND grantRecord.DestinationGeneration = authority.Generation
+            WHERE route.CustomerId = @customer AND route.ProducerName = @destination
+                AND (route.PausedAtUtc IS NOT NULL OR grantRecord.PublishingEnabledAt IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
+                    WHERE ProducerName = route.ProducerName AND CompletedAt IS NULL);
+            """, sql, tx);
+        read.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
+        read.Parameters.Add("@destination", SqlDbType.NVarChar, 128).Value = destination;
+        ActiveStreamPublisher authority;
+        string node;
+        long offset;
+        bool completed;
+        await using (var row = await read.ExecuteReaderAsync(token))
+        {
+            if (!await row.ReadAsync(token))
+                throw new InvalidOperationException("No committed TX14 grant for the current destination authority.");
+            authority = new ActiveStreamPublisher(row.GetGuid(0), row.GetString(1), row.GetString(2), row.GetGuid(3), row.GetInt64(4));
+            node = row.GetString(5);
+            offset = row.GetInt64(6);
+            completed = !row.IsDBNull(7);
+        }
+        if (completed)
+        {
+            await tx.CommitAsync(token);
+            return;
+        }
+        if (destinationBroker.VirtualHost != authority.VirtualHost
+            || destinationBroker.UserName != RabbitMqPublisherHandoff.OwnerUser(authority.ScopeId, authority.Generation))
+            throw new InvalidOperationException("The destination credential does not match the SQL authority.");
+
+        var broker = await StreamSystem.Create(destinationBroker);
+        try
+        {
+            var reader = new StreamEventPositionReader(broker);
+            await reader.VerifyIncarnationAsync(authority.Stream, authority.Incarnation, token);
+            await reader.VerifyLastUserOffsetAsync(authority.Stream, offset + 1, token);
+            if (await broker.QueryOffset(ConsumerReference, authority.Stream) != (ulong)offset)
+                throw new InvalidOperationException("The destination consumer watermark changed after the SQL cutover.");
+            await handoff.GrantDestinationPublishingAsync(authority, node, token);
+            await reader.VerifyLastUserOffsetAsync(authority.Stream, offset + 1, token);
+        }
+        finally { await broker.Close(); }
+
+        await using var finish = new SqlCommand("""
+            UPDATE integration.StorageCutoverPublisherGrants SET PublishingEnabledAt = SYSUTCDATETIME()
+            WHERE DestinationIncarnation = @incarnation AND PublishingEnabledAt IS NULL;
+            UPDATE integration.AdmissionPublisherRoutes SET PausedAtUtc = NULL
+            WHERE CustomerId = @customer AND ProducerName = @destination;
+            """, sql, tx);
+        finish.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
+        finish.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
+        finish.Parameters.Add("@destination", SqlDbType.NVarChar, 128).Value = destination;
+        await finish.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
     }
 
     private async Task<(StorageTransferEvidence Evidence, ActiveStreamPublisher Authority, string Node,

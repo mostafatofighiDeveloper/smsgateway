@@ -313,11 +313,87 @@ internal static class StreamRotationTest
                             Console.WriteLine("TX14_POST_BARRIER_APPEND_REJECTED_ADMISSION_REMAINED_PAUSED");
                             return;
                         }
-                        await SwitchAsync();
+                        try
+                        {
+                            await preflight.ResumeDestinationPublishingAsync(customer, next, newOwner.OriginalConfig, default);
+                            throw new InvalidOperationException("The publisher grant succeeded before SQL cutover.");
+                        }
+                        catch (InvalidOperationException error) when (error.Message.Contains("No committed TX14 grant", StringComparison.Ordinal)) { }
+                        await RequireGrantStateAsync(null, "(?!)");
+
+                        using (var before = new GrantConnectionCut(forwardBeforeReset: false))
+                        using (var client = newOwner.CreateManagementClient(before))
+                        {
+                            var interrupted = new StorageTransferPreflight(connection, new RabbitMqPublisherHandoff(client));
+                            await RequireResetAsync(() => interrupted.VerifyAndSwitchAsync(customer, source, 1, initialPosition.Offset,
+                                oldOwner.ReplacementConfig, next, newOwner.OriginalConfig, default));
+                            if (before.Attempts != 1)
+                                throw new InvalidOperationException("The pre-apply reset did not intercept exactly one grant.");
+                        }
+                        await RequireGrantStateAsync(false, "(?!)");
+                        await RequirePausedAsync();
+                        try
+                        {
+                            await rotation.SwitchAsync(customer, next, source, oldOwner.ReplacementConfig, default);
+                            throw new InvalidOperationException("Ordinary rotation bypassed a pending publisher grant.");
+                        }
+                        catch (SqlException error) when (error.Number == 51066) { }
+                        Console.WriteLine("TX14_GRANT_REQUEST_RESET_BEFORE_APPLY_COMMITTED_DESTINATION_STAYED_READ_ONLY");
+
+                        var scopedPermission = RabbitMqPublisherHandoff.StreamPattern(next);
+                        using (var after = new GrantConnectionCut(forwardBeforeReset: true))
+                        using (var client = newOwner.CreateManagementClient(after))
+                        {
+                            var interrupted = new StorageTransferPreflight(connection, new RabbitMqPublisherHandoff(client));
+                            await RequireResetAsync(() => interrupted.ResumeDestinationPublishingAsync(customer, next, newOwner.OriginalConfig, default));
+                            if (after.Attempts != 1)
+                                throw new InvalidOperationException("The post-apply reset did not intercept exactly one grant.");
+                        }
+                        await RequireGrantStateAsync(false, scopedPermission);
+                        await RequirePausedAsync();
+                        using (var replay = new GrantConnectionCut(forwardBeforeReset: false))
+                        using (var client = newOwner.CreateManagementClient(replay))
+                        {
+                            var restarted = new StorageTransferPreflight(connection, new RabbitMqPublisherHandoff(client));
+                            await restarted.ResumeDestinationPublishingAsync(customer, next, newOwner.OriginalConfig, default);
+                            await restarted.ResumeDestinationPublishingAsync(customer, next, newOwner.OriginalConfig, default);
+                            if (replay.Attempts != 0)
+                                throw new InvalidOperationException("Replay attempted to reapply an already confirmed grant.");
+                        }
+                        await RequireGrantStateAsync(true, scopedPermission);
+                        var publisher = await StreamSystem.Create(newOwner.OriginalConfig);
+                        try
+                        {
+                            var probe = await publisher.CreateRawProducer(new RawProducerConfig(next) { Reference = next });
+                            await probe.Close();
+                        }
+                        finally { await publisher.Close(); }
                         var fresh = await AdmitAsync("new");
                         if (fresh.SubmissionId is null || fresh.IsReplay)
                             throw new InvalidOperationException("Verified destination did not reopen admission.");
-                        Console.WriteLine("TX14_DESTINATION_DIVERGENCE_OR_LAG_KEPT_PAUSED_MATCHED_CHECKPOINT_RESUMED");
+                        Console.WriteLine("TX14_POST_APPLY_RESET_RECONCILED_WITHOUT_REGRANT_AND_ADMISSION_RESUMED");
+
+                        async Task RequireGrantStateAsync(bool? completed, string expectedWrite)
+                        {
+                            await using var check = new SqlCommand("""
+                                SELECT CONVERT(bit, CASE WHEN PublishingEnabledAt IS NOT NULL THEN 1 ELSE 0 END)
+                                FROM integration.StorageCutoverPublisherGrants WHERE DestinationIncarnation = @incarnation;
+                                """, db);
+                            check.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                            if (await check.ExecuteScalarAsync() as bool? != completed
+                                || await newOwner.ReadOriginalWritePermissionAsync() != expectedWrite)
+                                throw new InvalidOperationException("SQL and RabbitMQ do not reflect the expected grant state.");
+                        }
+
+                        static async Task RequireResetAsync(Func<Task> action)
+                        {
+                            try { await action(); }
+                            catch (HttpRequestException error) when (error.InnerException is IOException or System.Net.Sockets.SocketException)
+                            {
+                                return;
+                            }
+                            throw new InvalidOperationException("The management grant did not observe a transport reset.");
+                        }
 
                         IHost CreateHost(long ceiling, Guid incarnation)
                         {

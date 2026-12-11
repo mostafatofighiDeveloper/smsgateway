@@ -46,15 +46,15 @@ public sealed class StreamRouteRotation(string connectionString)
         }
         finally { await broker.Close(); }
 
-        await SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, null, token);
+        await SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, null, null, token);
     }
 
     internal Task SwitchVerifiedAsync(long customerId, string expectedProducer, string destinationProducer,
-        ActiveStreamPublisher destination, StorageTransferEvidence evidence, CancellationToken token) =>
-        SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, evidence, token);
+        ActiveStreamPublisher destination, StorageTransferEvidence evidence, string destinationNode, CancellationToken token) =>
+        SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, evidence, destinationNode, token);
 
     private async Task SwitchCoreAsync(long customerId, string expectedProducer, string destinationProducer,
-        ActiveStreamPublisher destination, StorageTransferEvidence? evidence, CancellationToken token)
+        ActiveStreamPublisher destination, StorageTransferEvidence? evidence, string? destinationNode, CancellationToken token)
     {
         await using var db = new SqlConnection(connectionString);
         await db.OpenAsync(token);
@@ -68,6 +68,10 @@ public sealed class StreamRouteRotation(string connectionString)
             IF @actual IS NULL OR @actual COLLATE Latin1_General_100_BIN2 <> @expected
                 THROW 51060, 'The current publication route changed', 1;
             IF @pausedAt IS NULL THROW 51063, 'Pause admission before rotating the stream', 1;
+            IF EXISTS (
+                SELECT 1 FROM integration.StorageCutoverPublisherGrants WITH (UPDLOCK, HOLDLOCK)
+                WHERE CustomerId = @customer AND PublishingEnabledAt IS NULL)
+                THROW 51066, 'Resolve the pending TX14 publisher grant before rotating the stream', 1;
             IF @sourceIncarnation IS NULL AND EXISTS (
                 SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
                 WHERE ProducerName = @expected)
@@ -110,8 +114,13 @@ public sealed class StreamRouteRotation(string connectionString)
                   AND NOT EXISTS (SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
                     WHERE ProducerName = a.ProducerName AND CompletedAt IS NULL)
             ) THROW 51062, 'Destination authority or capacity could not be verified', 1;
-            UPDATE integration.AdmissionPublisherRoutes
-            SET ProducerName = @destination, PausedAtUtc = NULL WHERE CustomerId = @customer;
+            IF @sourceIncarnation IS NOT NULL
+                INSERT integration.StorageCutoverPublisherGrants
+                    (DestinationIncarnation, CustomerId, DestinationGeneration, ConfirmedOffset, BrokerNode)
+                VALUES (@incarnation, @customer, @generation, @watermark, @node);
+            UPDATE integration.AdmissionPublisherRoutes SET ProducerName = @destination,
+                PausedAtUtc = CASE WHEN @sourceIncarnation IS NOT NULL THEN @pausedAt END
+                WHERE CustomerId = @customer;
             COMMIT;
             """, db);
         command.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
@@ -125,6 +134,7 @@ public sealed class StreamRouteRotation(string connectionString)
         command.Parameters.Add("@sourceIncarnation", SqlDbType.UniqueIdentifier).Value = (object?)evidence?.Incarnation ?? DBNull.Value;
         command.Parameters.Add("@sourceGeneration", SqlDbType.BigInt).Value = (object?)evidence?.Generation ?? DBNull.Value;
         command.Parameters.Add("@watermark", SqlDbType.BigInt).Value = (object?)evidence?.Offset ?? DBNull.Value;
+        command.Parameters.Add("@node", SqlDbType.NVarChar, 255).Value = (object?)destinationNode ?? DBNull.Value;
         await command.ExecuteNonQueryAsync(token);
     }
 

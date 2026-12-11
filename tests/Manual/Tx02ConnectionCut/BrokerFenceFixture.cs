@@ -41,6 +41,21 @@ internal sealed class BrokerFenceFixture : IAsyncDisposable
     public StreamSystemConfig ReplacementConfig { get; }
     public RabbitMqPublisherHandoff BrokerHandoff => new(management);
 
+    public HttpClient CreateManagementClient(HttpMessageHandler handler)
+    {
+        var client = new HttpClient(handler) { BaseAddress = management.BaseAddress, Timeout = timeout };
+        client.DefaultRequestHeaders.Authorization = management.DefaultRequestHeaders.Authorization;
+        return client;
+    }
+
+    public async Task<string?> ReadOriginalWritePermissionAsync()
+    {
+        using var response = await management.GetAsync(PermissionPath + OriginalConfig.UserName);
+        response.EnsureSuccessStatusCode();
+        var permission = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        return permission.GetProperty("write").GetString();
+    }
+
     public async Task ProvisionAsync()
     {
         await CreateAccountAsync(OriginalConfig);

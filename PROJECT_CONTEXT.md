@@ -34,3 +34,5 @@ TX14 now has a bounded, explicitly invoked Stream materializer. The SQL admissio
 The TX14 transfer materializer can run as an opt-in Generic Host worker for one confirmed range. The API registration ships disabled. Cutover still requires independent TX14 preflight.
 
 TX14 now verifies the destination write fence and last user offset before changing the SQL route. The operator keeps that fence in place through cutover and releases the scoped write permission after confirming the SQL commit.
+
+The TX14 cutover now records a pending grant in SQL. The recovery operation verifies that commit, checks the broker's exact grant and resumes admission. Use ResumeDestinationPublishingAsync for an interrupted grant after SQL cutover.
