@@ -66,6 +66,19 @@ public sealed class GatewayDbContext(DbContextOptions<GatewayDbContext> options)
             entity.HasIndex(row => new { row.CreatedAt, row.EventId }).HasFilter("[PublishedAt] IS NULL");
             entity.HasOne<Submission>().WithMany().HasForeignKey(row => row.SubmissionId).OnDelete(DeleteBehavior.NoAction);
         });
+        model.Entity<InboundReceipt>(entity =>
+        {
+            entity.ToTable("InboundReceipts", "integration");
+            entity.HasKey(row => row.ReceiptId);
+            entity.Property(row => row.ReceiptId).ValueGeneratedNever();
+            entity.Property(row => row.ProviderAccount).HasMaxLength(128).IsUnicode(false);
+            entity.Property(row => row.PayloadHash).HasColumnType("binary(32)");
+            entity.Property(row => row.RawPayload).HasMaxLength(8192);
+            entity.Property(row => row.ReceivedAt).HasPrecision(3);
+            entity.Property(row => row.StoredAt).HasPrecision(3);
+            entity.Property(row => row.ProcessingState).HasMaxLength(32).IsUnicode(false);
+            entity.HasIndex(row => new { row.ProviderAccount, row.StoredAt });
+        });
     }
 
     private sealed class Submission
@@ -110,6 +123,17 @@ public sealed class GatewayDbContext(DbContextOptions<GatewayDbContext> options)
         public byte[] Payload { get; set; } = [];
         public DateTime CreatedAt { get; set; }
         public DateTime? PublishedAt { get; set; }
+    }
+
+    private sealed class InboundReceipt
+    {
+        public Guid ReceiptId { get; set; }
+        public string ProviderAccount { get; set; } = "";
+        public byte[] PayloadHash { get; set; } = [];
+        public byte[] RawPayload { get; set; } = [];
+        public DateTime ReceivedAt { get; set; }
+        public DateTime StoredAt { get; set; }
+        public string ProcessingState { get; set; } = "PendingCorrelation";
     }
 
     private sealed class Tenant

@@ -80,6 +80,47 @@ namespace SmsGateway.Infrastructure.Migrations
                     b.ToTable("IdempotencyClaims", "messaging");
                 });
 
+            modelBuilder.Entity("SmsGateway.Infrastructure.GatewayDbContext+InboundReceipt", b =>
+                {
+                    b.Property<Guid>("ReceiptId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<byte[]>("PayloadHash")
+                        .IsRequired()
+                        .HasColumnType("binary(32)");
+
+                    b.Property<string>("ProcessingState")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .IsUnicode(false)
+                        .HasColumnType("varchar(32)");
+
+                    b.Property<string>("ProviderAccount")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .IsUnicode(false)
+                        .HasColumnType("varchar(128)");
+
+                    b.Property<byte[]>("RawPayload")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("varbinary(max)");
+
+                    b.Property<DateTime>("ReceivedAt")
+                        .HasPrecision(3)
+                        .HasColumnType("datetime2(3)");
+
+                    b.Property<DateTime>("StoredAt")
+                        .HasPrecision(3)
+                        .HasColumnType("datetime2(3)");
+
+                    b.HasKey("ReceiptId");
+
+                    b.HasIndex("ProviderAccount", "StoredAt");
+
+                    b.ToTable("InboundReceipts", "integration");
+                });
+
             modelBuilder.Entity("SmsGateway.Infrastructure.GatewayDbContext+Message", b =>
                 {
                     b.Property<long>("Id")

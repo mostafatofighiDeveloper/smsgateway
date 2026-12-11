@@ -2,6 +2,8 @@
 
 ## ۱۱ دسامبر ۲۰۲۶
 
+POC تازهٔ TX07/TX08 پس از اعمال مایگریشن `DurableInboundReceipt` روی SQL توسعه موفق شد: انتشار بدون مقصد رد شد، انتشار دارای مقصد تأیید شد، قطع مصرف‌کننده و اتصال SQL بدون ACK کارگزار بازیابی شدند، تکرار همان ReceiptId یک رکورد SQL گذاشت و قطع پس از commit و پیش از ACK نیز بدون اثر تکراری بازیابی شد. جزئیات در [TX07_TX08_DLR_LOCAL_REPORT.md](/TX07_TX08_DLR_LOCAL_REPORT.md) آمده است.
+
 | شناسه | وضعیت | شاهد |
 | --- | --- | --- |
 | LOCAL-ENV-01 | PASS_LOCAL | RabbitMQ و SQL Server توسعه در حال اجرا؛ WSL توزیع نصب‌شده ندارد؛ Redis service یا executable در PATH یافت نشد. |

@@ -38,6 +38,7 @@
 - [ ] ذخیره پایدار DLR/MO پیش از ACK
 - [ ] آزمایش Quorum در برابر Streams و سیاست ظرفیت/retention
 - [ ] پردازش دسته‌ای SQL، Inbox و ACK پس از commit
+- [x] POC محلی TX07/TX08: تأیید Quorum پیش از ACK ورودی و ثبت خام یکتای SQL پیش از ACK کارگزار با آزمون قطع و بازپخش
 - [ ] correlation، گزارش زودرس/دیررس، تعارض و quarantine
 - [ ] callback پایدار، SSRF و retry محدود
 - [ ] تطبیق مالی و عملیاتی و بازیابی بدون تکرار اثر
