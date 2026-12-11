@@ -200,32 +200,88 @@ internal static class StreamRotationTest
                         catch (InvalidDataException) { }
                         await RequirePausedAsync();
 
+                        var materializer = new StorageJournalMaterializer(connection);
+                        try
+                        {
+                            await materializer.MaterializeBatchAsync(next, newOwner.OriginalConfig, initialPosition.Offset, default);
+                            throw new InvalidOperationException("An invalid journal entry was materialized.");
+                        }
+                        catch (InvalidDataException) { }
+                        if (await system.TryQueryOffset(StorageTransferPreflight.ConsumerReference, next) is not null)
+                            throw new InvalidOperationException("An invalid batch advanced RabbitMQ.");
+                        await using (var check = new SqlCommand("""
+                            SELECT COUNT(*) FROM integration.StorageConsumerCheckpoints WHERE Incarnation = @incarnation;
+                            """, db))
+                        {
+                            check.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                            if ((int)(await check.ExecuteScalarAsync())! != 0)
+                                throw new InvalidOperationException("An invalid batch advanced SQL.");
+                        }
+
                         await system.DeleteStream(next);
                         await system.CreateStream(new StreamSpec(next));
                         await WriteMarkerAsync(system, next, nextIncarnation, timeout);
                         await PublishFixtureAsync(Encoding.UTF8.GetBytes(eventBeforeTransfer.Envelope));
                         await PublishFixtureAsync(StreamEventPositionReader.EncodeLookupBarrier(Guid.NewGuid()));
-                        await system.StoreOffset(StorageTransferPreflight.ConsumerReference, next, 0);
+                        await materializer.MaterializeBatchAsync(next, newOwner.OriginalConfig, 0, default);
                         try { await SwitchAsync(); throw new InvalidOperationException("Behind consumer was accepted."); }
                         catch (InvalidOperationException error) when (error.Message.Contains("consumer watermark", StringComparison.Ordinal)) { }
                         await RequirePausedAsync();
 
-                        await system.StoreOffset(StorageTransferPreflight.ConsumerReference, next, (ulong)initialPosition.Offset);
-                        try { await SwitchAsync(); throw new InvalidOperationException("Missing SQL checkpoint was accepted."); }
-                        catch (SqlException error) when (error.Number == 51064) { }
+                        var disconnected = false;
+                        try
+                        {
+                            await materializer.MaterializeBatchAsync(next, newOwner.OriginalConfig, initialPosition.Offset,
+                                async broker =>
+                                {
+                                    await broker.Close();
+                                    disconnected = broker.IsClosed;
+                                    throw new IOException("Controlled consumer disconnect after SQL commit.");
+                                }, default);
+                            throw new InvalidOperationException("The consumer did not disconnect.");
+                        }
+                        catch (IOException) when (disconnected) { }
+
+                        var firstEffect = await RequireCommittedEffectAsync();
+                        if (await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != 0)
+                            throw new InvalidOperationException("RabbitMQ advanced despite the post-commit disconnect.");
+                        try { await SwitchAsync(); throw new InvalidOperationException("Cutover accepted a lagging broker checkpoint."); }
+                        catch (InvalidOperationException error) when (error.Message.Contains("consumer watermark", StringComparison.Ordinal)) { }
                         await RequirePausedAsync();
-                        await using var checkpoint = new SqlCommand("""
-                            INSERT integration.StorageConsumerCheckpoints (Incarnation, CommittedOffset) VALUES (@incarnation, @offset);
+
+                        var resumed = await new StorageJournalMaterializer(connection).MaterializeBatchAsync(next,
+                            newOwner.OriginalConfig, initialPosition.Offset, default);
+                        if (resumed != initialPosition.Offset
+                            || await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)resumed
+                            || await RequireCommittedEffectAsync() != firstEffect)
+                            throw new InvalidOperationException("Replay did not restore tracking with the original SQL effect.");
+                        Console.WriteLine("TX14_CONSUMER_DISCONNECTED_AFTER_SQL_COMMIT_REPLAY_RETAINED_ONE_EFFECT");
+
+                        await using var capacity = new SqlCommand("""
                             UPDATE integration.StreamRelayBudgets SET Reserved = @offset + 2 WHERE Incarnation = @incarnation;
                             """, db);
-                        checkpoint.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
-                        checkpoint.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset;
-                        await checkpoint.ExecuteNonQueryAsync();
+                        capacity.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                        capacity.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset;
+                        await capacity.ExecuteNonQueryAsync();
                         await SwitchAsync();
                         var fresh = await AdmitAsync("new");
                         if (fresh.SubmissionId is null || fresh.IsReplay)
                             throw new InvalidOperationException("Verified destination did not reopen admission.");
                         Console.WriteLine("TX14_DESTINATION_DIVERGENCE_OR_LAG_KEPT_PAUSED_MATCHED_CHECKPOINT_RESUMED");
+
+                        async Task<DateTime> RequireCommittedEffectAsync()
+                        {
+                            await using var check = new SqlCommand("""
+                                SELECT MaterializedAt FROM integration.MaterializedAdmissions WHERE EventId = @event
+                                    AND EXISTS (SELECT 1 FROM integration.StorageConsumerCheckpoints
+                                        WHERE Incarnation = @incarnation AND CommittedOffset = @offset AND EffectsCommitted = 1);
+                                """, db);
+                            check.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = oldEvent;
+                            check.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                            check.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset;
+                            return await check.ExecuteScalarAsync() is DateTime time
+                                ? time : throw new InvalidOperationException("No durable SQL effect and matching checkpoint.");
+                        }
 
                         async Task PublishFixtureAsync(byte[] payload)
                         {

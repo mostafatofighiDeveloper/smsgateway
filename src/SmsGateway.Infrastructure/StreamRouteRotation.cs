@@ -89,7 +89,7 @@ public sealed class StreamRouteRotation(string connectionString)
                     SELECT 1 FROM integration.StreamPublishingIds WITH (HOLDLOCK) WHERE ProducerName = @destination
                 ) OR NOT EXISTS (
                     SELECT 1 FROM integration.StorageConsumerCheckpoints WITH (HOLDLOCK)
-                    WHERE Incarnation = @incarnation AND CommittedOffset = @watermark
+                    WHERE Incarnation = @incarnation AND CommittedOffset = @watermark AND EffectsCommitted = 1
                 ) OR NOT EXISTS (
                     SELECT 1 FROM integration.StreamRelayBudgets WITH (HOLDLOCK)
                     WHERE Incarnation = @incarnation AND Reserved >= @watermark + 2

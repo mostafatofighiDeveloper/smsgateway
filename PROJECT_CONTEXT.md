@@ -28,3 +28,5 @@ The fenced mode of that test passes on single-node development RabbitMQ. An exte
 TX02 has an explicitly enabled Generic Host worker and SQL-owned Outbox assignments and per-incarnation capacity budgets. The development scenario verifies scoped selection, replay and safe stop. Automatic assignment and stream rotation remain open.
 
 TX01 now routes an authenticated customer via integration.AdmissionPublisherRoutes and commits the owner assignment with credit reservation and Outbox. New requests require a usable route. Existing claims replay without a new route check.
+
+TX14 now has a bounded, explicitly invoked Stream materializer. The SQL admission projection and incarnation checkpoint share a transaction. Development RabbitMQ replay recovered broker tracking after a post-commit disconnect. The report and next task are in TX14_STORAGE_PREFLIGHT_REPORT.md and NEXT_TASK.md.
