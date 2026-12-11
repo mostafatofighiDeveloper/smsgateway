@@ -157,3 +157,7 @@ TX02_SQL_SESSION_KILL_REPORT.md records two successful development runs of a ded
 ## TX02 post-commit SQL session termination
 
 TX02_SQL_POST_COMMIT_KILL_REPORT.md records a real ConfirmPublication commit followed by a guarded KILL of only its dedicated session while an artificial post-commit WAITFOR withheld the client response. Development SQL retained one confirmation at offset 1 and a published Outbox event; RabbitMQ Stream contained one matching event at offset 1. The pending-event replay did no work, duplicate confirmation kept reserved budget at 3, and conflicting evidence was rejected. The scenario passed twice, the pre-commit session-kill regression passed, Release built without warnings, and all 15 solution tests passed. SQL and the single-node broker remained online; this is not a three-host topology or target-load test.
+
+## TX02 deployment topology recheck
+
+On 2026-12-11 the read-only topology preflight returned exit 2: development SQL schema ready, one running RabbitMQ node on one host. No independent three-host test environment is available. Target throughput, inter-node network cut, actual node failure and deployment replay allowance remain unmeasured; the deployment topology checklist item remains open. See TX02_DEPLOYMENT_TOPOLOGY_REPORT.md.
