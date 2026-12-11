@@ -71,9 +71,15 @@ public sealed class SqlDlrProcessor(string connectionString)
 
             Guid? matchedAttempt = null;
             long partId = 0;
+            var ambiguousExternalId = false;
             await using (var lookup = Command(connection, transaction, """
-                SELECT AttemptId, PartId FROM integration.ProviderAttemptCorrelations WITH (UPDLOCK, HOLDLOCK)
-                WHERE ProviderAccount = @provider AND ExternalId = @external;
+                SELECT c.AttemptId, c.PartId
+                FROM integration.ProviderAttemptCorrelations c WITH (UPDLOCK, HOLDLOCK)
+                JOIN messaging.SubmitResults r ON r.ResultEventId = c.AcceptedEvidenceId AND r.AttemptId = c.AttemptId
+                JOIN messaging.SendAttempts a ON a.AttemptId = c.AttemptId AND a.PartId = c.PartId
+                WHERE c.ProviderAccount = @provider AND c.ExternalId = @external
+                  AND r.Outcome = 'Accepted' AND r.ProviderMessageId = c.ExternalId
+                  AND a.ProviderAccount = c.ProviderAccount;
                 """, ("@provider", SqlDbType.VarChar, receipt.ProviderAccount),
                 ("@external", SqlDbType.VarChar, parsed.ExternalId)))
             await using (var row = await lookup.ExecuteReaderAsync(token))
@@ -82,7 +88,14 @@ public sealed class SqlDlrProcessor(string connectionString)
                 {
                     matchedAttempt = row.GetGuid(0);
                     partId = row.GetInt64(1);
+                    ambiguousExternalId = await row.ReadAsync(token);
                 }
+            }
+            if (ambiguousExternalId)
+            {
+                await QuarantineAsync(connection, transaction, receipt, hash, "AmbiguousExternalId", true, token);
+                await transaction.CommitAsync(token);
+                return DlrProcessingState.Quarantined;
             }
             if (matchedAttempt is not Guid attemptId)
             {
@@ -175,6 +188,32 @@ public sealed class SqlDlrProcessor(string connectionString)
             DateTime.SpecifyKind(row.GetDateTime(2), DateTimeKind.Utc));
         await row.DisposeAsync();
         return await StoreAndApplyAsync(receipt, token);
+    }
+
+    public async Task<Guid?> ReconcilePendingAsync(Guid? after, int maximum, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximum, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maximum, 500);
+        var ids = new List<Guid>(maximum);
+        await using (var connection = new SqlConnection(connectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var query = new SqlCommand("""
+                SELECT TOP (@maximum) ReceiptId FROM integration.InboundReceipts
+                WHERE ProcessingState = 'PendingCorrelation' AND (@after IS NULL OR ReceiptId > @after)
+                ORDER BY ReceiptId;
+                """, connection);
+            query.Parameters.Add("@maximum", SqlDbType.Int).Value = maximum;
+            query.Parameters.Add("@after", SqlDbType.UniqueIdentifier).Value = (object?)after ?? DBNull.Value;
+            await using var rows = await query.ExecuteReaderAsync(token);
+            while (await rows.ReadAsync(token)) ids.Add(rows.GetGuid(0));
+        }
+        foreach (var id in ids)
+        {
+            token.ThrowIfCancellationRequested();
+            await ReconcileStoredAsync(id, token);
+        }
+        return ids.Count == maximum ? ids[^1] : null;
     }
 
     private static async Task QuarantineAsync(SqlConnection connection, SqlTransaction transaction,

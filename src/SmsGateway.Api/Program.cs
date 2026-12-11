@@ -3,7 +3,9 @@ using SmsGateway.Api;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddTx02Relay(builder.Configuration);
+builder.Services.AddDlrProcessing(builder.Configuration);
 var app = builder.Build();
+app.MapDlrSimulator();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));
 app.MapGet("/health/ready", () => Results.Problem(
     title: "Durable admission is not configured", statusCode: 503));

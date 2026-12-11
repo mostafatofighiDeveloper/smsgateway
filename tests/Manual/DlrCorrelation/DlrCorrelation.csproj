@@ -2,6 +2,7 @@
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../../src/SmsGateway.Infrastructure/SmsGateway.Infrastructure.csproj" />
+    <ProjectReference Include="../../../src/SmsGateway.Api/SmsGateway.Api.csproj" />
     <PackageReference Include="RabbitMQ.Client" />
   </ItemGroup>
 </Project>

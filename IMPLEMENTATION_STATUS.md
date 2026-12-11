@@ -172,4 +172,6 @@ Migration 20261211080502_DurableInboundReceipt was applied to development SQL; a
 
 ## TX08 durable correlation and atomic effects
 
+The subsequent TX06 and TX08 increment persists accepted submit evidence and correlation in one SQL transaction, and runs an opt-in DLR worker. See [the development report](TX06_TX08_HOSTING_REPORT.md) for the latest results and remaining operational gates.
+
 Migration 20261211083735_DlrCorrelationEffects was applied on development SQL. An accepted-attempt identity maps a provider-scoped external ID to one part, with reuse conservatively rejected. SqlDlrProcessor now records raw receipt, semantic event, part delivery projection and unapplied finance policy review intent in one serializable transaction before broker ACK; missing correlation stays pending and conflicting semantic/terminal evidence is quarantined. The DlrCorrelation manual scenario passed early receipt and later reconciliation, idempotent registration, concurrent duplicate replay, two conflict cases, and consumer loss after SQL commit before broker ACK on actual single-node RabbitMQ/SQL. The TX06 operational link, provider-specific semantics, ledger actions and multi-node evidence remain open. See TX08_CORRELATION_REPORT.md.

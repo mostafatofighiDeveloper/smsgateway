@@ -16,7 +16,9 @@ var queue = "smsgateway-dlr-test-" + Guid.NewGuid().ToString("N");
 var receipt = new DlrReceipt(Guid.NewGuid(), "development-simulator", "dlr:delivered:synthetic"u8.ToArray(), DateTime.UtcNow);
 var outageReceipt = new DlrReceipt(Guid.NewGuid(), "development-simulator", "dlr:pending:synthetic"u8.ToArray(), DateTime.UtcNow);
 var committedReceipt = new DlrReceipt(Guid.NewGuid(), "development-simulator", "dlr:committed:synthetic"u8.ToArray(), DateTime.UtcNow);
-var factory = new ConnectionFactory { HostName = "127.0.0.1", UserName = user, Password = password };
+var rabbitPort = int.TryParse(Environment.GetEnvironmentVariable("TX02_RABBIT_PORT"), out var configuredPort)
+    ? configuredPort : 5672;
+var factory = new ConnectionFactory { HostName = "127.0.0.1", Port = rabbitPort, UserName = user, Password = password };
 using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 var token = limit.Token;
 await using var broker = await factory.CreateConnectionAsync(token);
