@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using SmsGateway.Infrastructure;
+using SmsGateway.Domain;
 
 namespace SmsGateway.Api;
 
@@ -21,7 +22,9 @@ internal static class AdmissionEndpoint
             || request.Recipient is null || !Regex.IsMatch(request.Recipient, @"\A\+[1-9][0-9]{1,14}\z")
             || request.Parts is not { Length: > 0 and <= 255 }
             || request.Parts.Any(part => part is null || part.Encoding is not (0 or 8)
-                || part.Payload is null || !Regex.IsMatch(part.Payload, @"\A(?:[0-9A-Fa-f]{2}){1,140}\z")))
+                || part.Payload is null || !Regex.IsMatch(part.Payload, @"\A(?:[0-9A-Fa-f]{2}){1,140}\z")
+                || !EncodedPartValidation.IsValid(part.Encoding, Convert.FromHexString(part.Payload)))
+            || request.Parts.Select(part => part.Encoding).Distinct().Count() != 1)
             return Failure(422, "invalid_admission_input");
 
         var customer = client.GetValue<long>("CustomerId");
