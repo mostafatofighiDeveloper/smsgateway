@@ -6,6 +6,7 @@
     <Project Path="src/SmsGateway.Contracts/SmsGateway.Contracts.csproj" />
     <Project Path="src/SmsGateway.Domain/SmsGateway.Domain.csproj" />
     <Project Path="src/SmsGateway.Infrastructure/SmsGateway.Infrastructure.csproj" />
+    <Project Path="src/SmsGateway.ProviderSimulator/SmsGateway.ProviderSimulator.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/SmsGateway.Domain.Tests/SmsGateway.Domain.Tests.csproj" />

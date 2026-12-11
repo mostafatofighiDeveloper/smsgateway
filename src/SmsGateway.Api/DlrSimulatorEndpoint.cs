@@ -14,20 +14,32 @@ public static class DlrSimulatorEndpoint
         var settings = app.Configuration.GetSection("DlrProcessing:Simulator");
         if (!app.Environment.IsDevelopment() || !settings.GetValue<bool>("Enabled")) return;
         var broker = app.Services.GetRequiredService<DlrProcessingOptions>();
-        var account = settings["ProviderAccount"];
-        var hash = settings["TokenSha256"];
-        if (account is not { Length: > 0 and <= 128 } || account.Any(c => c is < '!' or > '~')
-            || hash is not { Length: 64 } || !hash.All(Uri.IsHexDigit))
-            throw new InvalidOperationException("The DLR simulator requires a provider account and token hash.");
-        var expected = Convert.FromHexString(hash);
+        var profiles = settings.GetSection("Providers").GetChildren().ToArray();
+        if (profiles.Length == 0) profiles = [settings];
+        var identities = profiles.Select(profile =>
+        {
+            var account = profile["ProviderAccount"];
+            var hash = profile["TokenSha256"];
+            if (account is not { Length: > 0 and <= 128 } || account.Any(c => c is < '!' or > '~')
+                || hash is not { Length: 64 } || !hash.All(Uri.IsHexDigit))
+                throw new InvalidOperationException("The DLR simulator requires a provider account and token hash.");
+            return (Account: account, Hash: Convert.FromHexString(hash));
+        }).ToArray();
+        if (identities.Length > 16 || identities.Select(i => i.Account).Distinct(StringComparer.Ordinal).Count() != identities.Length
+            || identities.Select(i => Convert.ToHexString(i.Hash)).Distinct().Count() != identities.Length)
+            throw new InvalidOperationException("The DLR simulator identities must be distinct and limited to 16.");
 
         app.MapPost("/internal/simulator/dlr", async (HttpContext context, SimulatorReceipt request, CancellationToken token) =>
         {
             var authorization = context.Request.Headers.Authorization.ToString();
             if (context.Connection.RemoteIpAddress is not { } address || !IPAddress.IsLoopback(address)
-                || !authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) || authorization.Length != 71
-                || !CryptographicOperations.FixedTimeEquals(expected, SHA256.HashData(Encoding.UTF8.GetBytes(authorization[7..]))))
+                || !authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) || authorization.Length != 71)
                 return Results.Unauthorized();
+            var provided = SHA256.HashData(Encoding.UTF8.GetBytes(authorization[7..]));
+            string? account = null;
+            foreach (var identity in identities)
+                if (CryptographicOperations.FixedTimeEquals(identity.Hash, provided)) account = identity.Account;
+            if (account is null) return Results.Unauthorized();
             if (request.ReceiptId == Guid.Empty || request.ReceivedAt.Kind != DateTimeKind.Utc
                 || request.Payload is not { Length: > 0 and <= 8192 }) return Results.BadRequest();
 

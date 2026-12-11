@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>شبیه‌ساز ارائه‌دهنده</title>
+<style>
+body{font:16px Tahoma,sans-serif;background:#f5f7fb;color:#142638;margin:0;padding:2rem}
+main{max-width:48rem;margin:auto} h1{font-size:1.55rem}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:1rem}
+dl div{background:white;border:1px solid #d5dfe8;padding:1rem;border-radius:.5rem}
+dd{margin:.65rem 0 0;font-size:1.7rem;color:#175965}p{color:#8e2929}
+</style>
+<main>
+<h1 id="name">شبیه‌ساز ارائه‌دهنده</h1>
+<dl>
+<div><dt>دریافتی</dt><dd id="received">—</dd></div>
+<div><dt>DLR تأییدشده</dt><dd id="sent">—</dd></div>
+<div><dt>باقی‌مانده</dt><dd id="remaining">—</dd></div>
+<div><dt>ردشده</dt><dd id="rejected">—</dd></div>
+<div><dt>DLR ناموفق</dt><dd id="failed">—</dd></div>
+</dl>
+<p id="status" role="status"></p>
+</main>
+<script>
+const number = new Intl.NumberFormat('fa-IR');
+async function refresh() {
+  try {
+    const response = await fetch('/stats', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    if (!response.ok) throw new Error();
+    const stats = await response.json();
+    document.getElementById('name').textContent = stats.name;
+    for (const key of ['received', 'sent', 'remaining', 'rejected', 'failed']) {
+      document.getElementById(key).textContent = number.format(stats[key]);
+    }
+    document.getElementById('status').textContent = '';
+  } catch {
+    document.getElementById('status').textContent = 'دریافت شمارنده‌ها ممکن نیست.';
+  }
+  setTimeout(refresh, 1500);
+}
+refresh();
+</script>
+</html>
