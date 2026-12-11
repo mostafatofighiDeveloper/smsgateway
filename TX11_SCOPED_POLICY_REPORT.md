@@ -10,7 +10,7 @@ DLR ناموفق مرتبط فقط یک مورد بررسی پایدار برا�
 
 `GET/POST /api/v1/internal/refund-rules` برای مشاهده و انتشار و `GET /api/v1/internal/refund-rules/reviews` برای موارد بررسی مشتری است. ناشر از `RefundRules:Publisher` با شناسهٔ مشتری، ActorId، هش توکن و انقضا احراز می‌شود. پنل MVC در `/refund-rules` از `RefundRules:ApiBaseUrl` با HTTPS به API می‌رسد. تعریف نسخه از DTO با فیلدهای `policyVersionId`، `providerAccount`، `messageType`، `tariffId`، `reasonCode`، `refundBasisPoints`، `maxMinorPerPart`، `validFrom`، `validUntil`، `isSynthetic` و `contractEvidence` استفاده می‌کند.
 
-رکورد مصنوعی فقط به قسمت مصنوعی می‌خورد. برای انتشار سیاست تولید، پیش‌نیاز تأیید بند مالی قرارداد اپراتور، درج مرجع مصوبه در `ContractEvidence` و فعال‌سازی صریح `RefundRules:ProductionEnabled` است. این پیش‌نیاز به ادامهٔ توسعه و آزمایش محلی مربوط نمی‌شود. در حال حاضر snapshot از fixture آزمایشی تأمین شد. اتصال خودکار نوع و تعرفه از پذیرش عملیاتی و آزمون HTTP پنل و API باقی است.
+رکورد مصنوعی فقط به قسمت مصنوعی می‌خورد. برای انتشار سیاست تولید، پیش‌نیاز تأیید بند مالی قرارداد اپراتور، درج مرجع مصوبه در `ContractEvidence` و فعال‌سازی صریح `RefundRules:ProductionEnabled` است. این پیش‌نیاز به ادامهٔ توسعه و آزمایش محلی مربوط نمی‌شود. مایگریشن `20261211193000_AdmissionRefundScope` نیز نوع و تعرفه را در همان تراکنش TX01 از جدول تنظیم سمت سرور `customer.AdmissionRefundProfiles` بر اساس مشتری و ClientScope ثبت می‌کند. SQL توسعه تأیید کرد که حذف پروفایل، snapshot پذیرش قبلی و بازپخش را تغییر نمی‌دهد و پذیرش بدون پروفایل snapshot نمی‌سازد. آزمون HTTP پنل و API باقی است.
 
 ## نتیجهٔ واقعی SQL توسعه
 

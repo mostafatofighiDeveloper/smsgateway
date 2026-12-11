@@ -55,7 +55,10 @@ internal static class AdmissionRoutingTest
             Console.WriteLine("MISSING_AND_EXHAUSTED_ROUTE_NO_CREDIT_OR_OUTBOX_EFFECTS");
 
             // Provision usable capacity for this test-only stream. No RabbitMQ stream or credentials are provisioned.
-            mutation.CommandText = "UPDATE integration.StreamRelayBudgets SET Capacity = 7 WHERE Incarnation = @incarnation;";
+            mutation.CommandText = """
+                UPDATE integration.StreamRelayBudgets SET Capacity = 7 WHERE Incarnation = @incarnation;
+                INSERT customer.AdmissionRefundProfiles VALUES (@customer, 'routing-test', 'Transactional', 7, 1);
+                """;
             await mutation.ExecuteNonQueryAsync();
             var pair = await Task.WhenAll(AdmitAsync(hash), AdmitAsync(hash));
             if (pair.Any(result => result.ErrorCode is not null || result.SubmissionId is null)
@@ -63,11 +66,14 @@ internal static class AdmissionRoutingTest
                 throw new InvalidOperationException("Concurrent identical admissions did not converge on one submission.");
 
             await RemoveRouteAsync();
+            mutation.CommandText = "DELETE customer.AdmissionRefundProfiles WHERE CustomerId = @customer AND ClientScope = 'routing-test';";
+            await mutation.ExecuteNonQueryAsync();
             var replay = await AdmitAsync(hash);
             var conflict = await AdmitAsync(SHA256.HashData("different-fixture"u8));
             if (!replay.IsReplay || replay.SubmissionId != pair[0].SubmissionId || conflict.ErrorCode != "idempotency_conflict")
                 throw new InvalidOperationException("Route removal changed the durable idempotency outcome.");
             await RequireEffectsAsync(db, customer, producer, expected: 1);
+            await RequireSnapshotAsync(pair[0].SubmissionId!.Value, 1);
             Console.WriteLine("ONE_SUBMISSION_ONE_RESERVATION_ONE_ASSIGNED_OUTBOX_REPLAY_STABLE");
 
             mutation.CommandText = """
@@ -93,9 +99,23 @@ internal static class AdmissionRoutingTest
                 throw new InvalidOperationException("The drain threshold prevented a valid replay.");
             await RequireEffectsAsync(db, customer, producer, expected: firstWon ? 2 : 1);
             await RequireEffectsAsync(db, otherCustomer, producer, expected: firstWon ? 0 : 1);
+            await RequireSnapshotAsync(winnerReplay.SubmissionId!.Value, 0);
+            Console.WriteLine("TX01_REFUND_SCOPE_SNAPSHOT_STABLE_REPLAY_AND_MISSING_PROFILE_VERIFIED");
             Console.WriteLine("SHARED_STREAM_CONCURRENT_ADMISSIONS_ONE_ALLOWED_DRAIN_AND_REPLAY_HEADROOM_PRESERVED");
         }
         finally { await RemoveRouteAsync(); }
+
+        async Task RequireSnapshotAsync(long submission, int expected)
+        {
+            await using var verify = new SqlCommand("""
+                SELECT COUNT(*) FROM customer.RefundPartScopes r
+                JOIN messaging.Parts p ON p.Id = r.PartId JOIN messaging.Messages m ON m.Id = p.MessageId
+                WHERE m.SubmissionId = @submission AND MessageType = 'Transactional' AND TariffId = 7 AND IsSynthetic = 1;
+                """, db);
+            verify.Parameters.Add("@submission", SqlDbType.BigInt).Value = submission;
+            if (await verify.ExecuteScalarAsync() is not int count || count != expected)
+                throw new InvalidOperationException("Unexpected admission refund snapshot.");
+        }
 
         async Task RequireUnavailableAsync()
         {
