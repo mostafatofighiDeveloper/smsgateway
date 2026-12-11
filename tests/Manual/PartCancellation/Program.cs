@@ -34,8 +34,9 @@ await using var seed = new SqlCommand("""
     DECLARE @message bigint = SCOPE_IDENTITY();
     INSERT messaging.Parts(MessageId, Ordinal, Encoding, Payload)
         SELECT @message, n, 0, 0x41 FROM (VALUES (1),(2),(3),(4),(5),(6)) v(n);
+    INSERT customer.SettlementPolicies VALUES (1000000000 + @customer, 'Accepted');
     INSERT messaging.AdmissionReservations (SubmissionId, Currency, UnitPriceMinor, TotalMinor, PolicyVersionId)
-        VALUES (@submission, 'IRR', 1, 6, 1);
+        VALUES (@submission, 'IRR', 1, 6, 1000000000 + @customer);
     INSERT integration.OutboxEvents (EventId, SubmissionId, EventType, SchemaVersion, Payload, CreatedAt, PublishedAt)
         VALUES (@event, @submission, 'AdmissionRecorded', 1, 0x7B7D, @now, @now);
     INSERT integration.PublicationConfirmations VALUES (@event, NEWID(), 'cancel-fixture', 0, @now);
@@ -127,7 +128,9 @@ await RaceAsync(0, cancellationFirst: true, intent: false, blockedCancellation: 
 await RaceAsync(1, cancellationFirst: false, intent: false, blockedCancellation: false);
 await RaceAsync(2, cancellationFirst: true, intent: true, blockedCancellation: false);
 await RaceAsync(3, cancellationFirst: false, intent: true, blockedCancellation: true);
-await dispatch.RecordResultAsync(attempts[3].Id, new SubmitResult(Guid.NewGuid(), AttemptState.Ambiguous,
+var ambiguousEvidence = Guid.NewGuid();
+var acceptedEvidence = Guid.NewGuid();
+await dispatch.RecordResultAsync(attempts[3].Id, new SubmitResult(ambiguousEvidence, AttemptState.Ambiguous,
     null, "simulation-timeout"u8.ToArray()), token);
 if ((await cancel.CancelAsync(customer, attempts[3].PartId, Guid.NewGuid(), token)).Outcome
     != PartCancellationOutcome.CannotProveUnsent)
@@ -139,7 +142,7 @@ foreach (var index in new[] { 4, 5 })
     await dispatch.ClaimAsync(attempt, 1, provider, owner, token);
     await dispatch.RecordIntentAsync(attempt, 1, provider, owner, token);
     var accepted = index == 5;
-    await dispatch.RecordResultAsync(attempt.Id, new SubmitResult(Guid.NewGuid(),
+    await dispatch.RecordResultAsync(attempt.Id, new SubmitResult(accepted ? acceptedEvidence : Guid.NewGuid(),
         accepted ? AttemptState.Accepted : AttemptState.DefinitiveRejected,
         accepted ? code : null, "simulation-result"u8.ToArray()), token);
     if ((await cancel.CancelAsync(customer, attempt.PartId, Guid.NewGuid(), token)).Outcome !=
@@ -147,19 +150,55 @@ foreach (var index in new[] { 4, 5 })
         throw new InvalidOperationException("TX10 did not distinguish accepted and definitive rejection.");
 }
 await RejectAsync(51087, () => cancel.CancelAsync(long.MaxValue, attempts[0].PartId, Guid.NewGuid(), token));
+var capture = new SqlPartSettlement(connectionString);
+var captureId = Guid.NewGuid();
+await RejectAsync(51091, () => capture.CaptureAsync(customer, attempts[3].PartId, Guid.NewGuid(), ambiguousEvidence, token));
+await RejectAsync(51090, () => capture.CaptureAsync(customer, attempts[0].PartId, Guid.NewGuid(), acceptedEvidence, token));
+await using (var follower = new SqlConnection(connectionString))
+{
+    await follower.OpenAsync(token);
+    await using var tx = (SqlTransaction)await sql.BeginTransactionAsync(token);
+    await using var first = new SqlCommand("messaging.CaptureAcceptedPart", sql, tx) { CommandType = CommandType.StoredProcedure };
+    first.Parameters.Add("@Operation", SqlDbType.UniqueIdentifier).Value = captureId;
+    first.Parameters.Add("@Customer", SqlDbType.BigInt).Value = customer;
+    first.Parameters.Add("@Part", SqlDbType.BigInt).Value = attempts[5].PartId;
+    first.Parameters.Add("@Evidence", SqlDbType.UniqueIdentifier).Value = acceptedEvidence;
+    if (await first.ExecuteScalarAsync(token) is not true) throw new InvalidOperationException("Capture did not post.");
+    await using var second = CancelCommand(follower, attempts[5], Guid.NewGuid());
+    var pending = second.ExecuteScalarAsync(token);
+    await using var check = new SqlCommand("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = @id AND blocking_session_id = @@SPID;", sql, tx);
+    check.Parameters.Add("@id", SqlDbType.Int).Value = follower.ServerProcessId;
+    var blocked = false;
+    for (var poll = 0; poll < 60 && !pending.IsCompleted; poll++)
+    {
+        if (await check.ExecuteScalarAsync(token) is 1) { blocked = true; break; }
+        await Task.Delay(25, token);
+    }
+    if (!blocked) throw new InvalidOperationException("Cancellation did not wait for capture.");
+    await tx.CommitAsync(token);
+    if (await pending is not (byte)1) throw new InvalidOperationException("Captured credit was released.");
+}
+if (await capture.CaptureAsync(customer, attempts[5].PartId, captureId, acceptedEvidence, token))
+    throw new InvalidOperationException("Capture replay posted again.");
+await RejectAsync(51090, () => capture.CaptureAsync(customer, attempts[5].PartId, Guid.NewGuid(), acceptedEvidence, token));
 await using var verify = new SqlCommand("""
     SELECT (SELECT COUNT(*) FROM customer.AdmissionReleasePostings WHERE SubmissionId = @submission),
            (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId = @customer),
            (SELECT SUM(AmountMinor) FROM customer.AdmissionReleaseLedger WHERE SubmissionId = @submission),
-           (SELECT COUNT(*) FROM customer.AdmissionReleaseLedger WHERE SubmissionId = @submission);
+           (SELECT COUNT(*) FROM customer.AdmissionReleaseLedger WHERE SubmissionId = @submission),
+           (SELECT COUNT(*) FROM customer.AdmissionCapturePostings WHERE SubmissionId = @submission AND PolicyVersionId = 1000000000 + @customer),
+           (SELECT SUM(AmountMinor) FROM customer.AdmissionCaptureLedger WHERE SubmissionId = @submission),
+           (SELECT SUM(AmountMinor) FROM customer.AdmissionCaptureLedger WHERE SubmissionId = @submission AND AccountKind = 'Captured');
     """, sql);
 verify.Parameters.Add("@submission", SqlDbType.BigInt).Value = submission;
 verify.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
 await using var proof = await verify.ExecuteReaderAsync(token);
 if (!await proof.ReadAsync(token) || proof.GetInt32(0) != 4 || proof.GetInt64(1) != 98
-    || proof.GetInt64(2) != 0 || proof.GetInt32(3) != 8)
+    || proof.GetInt64(2) != 0 || proof.GetInt32(3) != 8 || proof.GetInt32(4) != 1
+    || proof.GetInt64(5) != 0 || proof.GetInt64(6) != 1)
     throw new InvalidOperationException("TX10 release count, balance, or ledger mismatch.");
 Console.WriteLine("TX12_FOUR_SQL_RACES_VERIFIED_TX10_FOUR_UNIQUE_BALANCED_RELEASES_AVAILABLE_98");
+Console.WriteLine("TX09_CAPTURE_RELEASE_RACE_REPLAY_AMBIGUOUS_VERIFIED_ONE_BALANCED_CAPTURE");
 
 static async Task RejectAsync(int number, Func<Task> run)
 {

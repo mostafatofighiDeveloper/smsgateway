@@ -2,6 +2,8 @@
 
 ## ۱۱ دسامبر ۲۰۲۶
 
+آزمون هم‌زمانی TX09 و TX10، حفظ رزرو مبهم و بازپخش برداشت روی SQL توسعه موفق شد. [گزارش برداشت](TX09_CAPTURE_REPORT.md).
+
 هر سه بستهٔ شبیه‌ساز روی Kestrel و سپس روی IIS، بازپخش درخواست، تأیید DLR و ثبت SQL را گذراندند. [گزارش شبیه‌ساز](PROVIDER_SIMULATOR_REPORT.md).
 
 آزمون انتهابه‌انتها با سه سایت IIS، intent پایدار، پذیرش TX06، گذار همان DLR از PendingCorrelation به Linked و بازپخش بدون درخواست HTTP یا اثر SQL اضافه را تأیید کرد. [گزارش ارسال و DLR](IIS_DISPATCH_E2E_REPORT.md).
