@@ -1,5 +1,7 @@
 # آزمون‌های دستی TX02
 
+برای آزمون کم‌خطر Quorum Queue تک‌گره‌ای، `./tests/Manual/Test-LocalQuorumQueue.ps1` را با `TX02_RABBIT_USER` و `TX02_RABBIT_PASSWORD` اجرا کنید. صف آزمایشی با نام یکتا ساخته، یک پیام منتشر و خوانده، سپس در `finally` حذف می‌شود. این آزمون ناشر تأییدشده، چند replica یا دوام در خرابی گره را بررسی نمی‌کند؛ نتیجه در [TEST_RESULTS.md](/TEST_RESULTS.md) آمده است.
+
 این برنامه‌ها ابزارهای توسعه‌اند و جداگانه اجرا می‌شوند.
 
 - `Tx02LostConfirmation`: پس از append، callback را نادیده می‌گیرد و بازپخش و pending ماندن Outbox را می‌سنجد. در دیتابیس توسعه رویداد آزمایشی پایدار می‌سازد.

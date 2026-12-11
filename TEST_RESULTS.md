@@ -1,0 +1,16 @@
+# نتایج آزمون محلی V5
+
+## ۱۱ دسامبر ۲۰۲۶
+
+| شناسه | وضعیت | شاهد |
+| --- | --- | --- |
+| LOCAL-ENV-01 | PASS_LOCAL | RabbitMQ و SQL Server توسعه در حال اجرا؛ WSL توزیع نصب‌شده ندارد؛ Redis service یا executable در PATH یافت نشد. |
+| LOCAL-QQ-01 | PASS_LOCAL | `tests/Manual/Test-LocalQuorumQueue.ps1`: ایجاد صف quorum با نام یکتا روی RabbitMQ موجود، انتشار و دریافت دقیق یک پیام، سپس حذف صف. فقط یک replica/گره؛ publisher confirm در این آزمون سنجیده نشد. |
+| LOCAL-TX02-01 | PASS_LOCAL | `--sql-operational-relay-post-commit-kill`: پس از commit واقعی، نشست اختصاصی SQL قطع شد؛ مدرک و offset یکتا، Outbox منتشر و بودجه ثابت ماند. |
+| LOCAL-TX02-02 | PASS_LOCAL | `--sql-stream-rotation-load`: ۱۲ رویداد، ۲۴ قسمت، ۱۲ بازپخش، ۳ قطع TCP، ۳ تلاش اضافی و ۳۱ جایگاه رزروشده؛ توقف ظرفیت رخ نداد. پذیرش/تخلیه/تعویض: ۹۶/۶۲۷/۳۷ میلی‌ثانیه. |
+| LOCAL-BUILD-01 | PASS_LOCAL | `dotnet build SmsGateway.slnx -c Release --no-restore`: صفر هشدار و خطا؛ `dotnet test SmsGateway.slnx -c Release --no-build`: ۱۵ موفق. |
+| LOCAL-CLUSTER-01 | BLOCKED_LOCAL | سه گرهٔ ایزوله ساخته نشدند؛ حافظهٔ آزاد پس از آزمون‌ها حدود ۲٫۰ گیبی‌بایت بود، WSL Ubuntu و Docker/Podman حاضر نبودند. ساخت سه گرهٔ تازه کنار سرویس‌های موجود بدون حاشیهٔ ایمن حافظه انجام نشد. |
+| LOCAL-REDIS-01 | BLOCKED_LOCAL | Redis قابل اجرا/سرویس در محیط شناسایی نشد؛ قطع و بازیابی آن آزمون نشد. |
+| LOCAL-DLR-01 | NOT_RUN | مسیر پایدار DLR، ACK پس از ثبت، dedup و آزمون‌های خرابی وابسته هنوز پیاده/متصل نشده‌اند. |
+
+هیچ پیامک واقعی ارسال نشد. سناریوهای دیگر پیوست، از جمله از دست رفتن quorum، خرابی گره، قطع SQL/Redis/RabbitMQ، consumer crash و آزمون مالی/Unknown، در این نوبت اجرا نشدند و نباید موفق فرض شوند.

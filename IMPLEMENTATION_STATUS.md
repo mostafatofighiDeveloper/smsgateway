@@ -161,3 +161,7 @@ TX02_SQL_POST_COMMIT_KILL_REPORT.md records a real ConfirmPublication commit fol
 ## TX02 deployment topology recheck
 
 On 2026-12-11 the read-only topology preflight returned exit 2: development SQL schema ready, one running RabbitMQ node on one host. No independent three-host test environment is available. Target throughput, inter-node network cut, actual node failure and deployment replay allowance remain unmeasured; the deployment topology checklist item remains open. See TX02_DEPLOYMENT_TOPOLOGY_REPORT.md.
+
+## Local infrastructure continuation
+
+The requested local infrastructure inventory found Windows with 16 GB total RAM but only about 2.5 GiB free initially and 2.0 GiB after testing, 138 GB free on D:, 4 CPU cores/8 logical processors, running SQL Server and RabbitMQ, and no installed WSL distribution, Docker/Podman or Redis executable/service found in the checked paths/PATH. An isolated three-node cluster was not started because available memory offered no safe headroom beside existing services. A temporary single-node quorum queue accepted and returned one exact message, then was deleted. The real development SQL/Stream post-commit TX02 test passed again. The 12-event stream rotation load test passed with three TCP cuts and three extra attempts. Release build had zero warnings and all 15 tests passed. Local cluster/failure and production validation remain open; see TEST_RESULTS.md, BENCHMARK_RESULTS.md, RISK_REGISTER.md, NEXT_TASK.md and PRODUCTION_VALIDATION_PENDING.md. The absence of production hosts does not block unrelated local work.
