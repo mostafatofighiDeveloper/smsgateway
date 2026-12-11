@@ -33,6 +33,8 @@
 
 حالت `--sql-operational-relay-session-kill` نشست اختصاصی و غیرتجمیعی `integration.ConfirmPublication` را پس از مشاهدهٔ انتظار آن روی قفل Outbox آزمایشی با SPID و نام برنامهٔ تأییدشده قطع می‌کند. وضعیت Outbox، مدرک SQL، offset یکتای Stream و بودجهٔ هر دو تلاش بررسی می‌شود. جزئیات در [گزارش قطع نشست](/TX02_SQL_SESSION_KILL_REPORT.md) آمده است.
 
+حالت `--sql-operational-relay-post-commit-kill` پس از commit واقعی `ConfirmPublication` و پیش از پاسخ کلاینت، فقط نشست اختصاصی آن را قطع می‌کند. مدرک و offset یکتا، Outbox منتشر و بودجهٔ ثابت پس از بازپخش را روی SQL و Stream توسعه می‌سنجد. جزئیات در [گزارش قطع پس از commit](/TX02_SQL_POST_COMMIT_KILL_REPORT.md) آمده است.
+
 این آزمون میزبان را با مایگریشن `ScopeAndBudgetStreamRelay` نیز بررسی می‌کند. میزبان در حالت عادی غیرفعال است. برای توسعه، پس از ثبت تخصیص‌ها و بودجهٔ Stream اختصاصی، تنظیمات `Tx02__Enabled`، `Tx02__ProducerName`، `Tx02__Host`، `Tx02__User`، `Tx02__Password` و `Tx02__VirtualHost` را از محیط بدهید. `Tx02__Port` پیش‌فرض ۵۵۵۲ است. حساب باید با نسل فعال ثبت‌شده در SQL تطبیق داشته باشد.
 ## تخصیص اتمیک Outbox در TX01
 

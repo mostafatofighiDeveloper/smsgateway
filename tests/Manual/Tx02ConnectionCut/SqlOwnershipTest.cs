@@ -18,7 +18,8 @@ internal enum SqlOwnershipScenario
     Reconcile,
     Relay,
     RelaySqlCut,
-    RelaySessionKill
+    RelaySessionKill,
+    RelayPostCommitKill
 }
 
 internal static class SqlOwnershipTest
@@ -68,7 +69,7 @@ internal static class SqlOwnershipTest
                     await fence.ProvisionAsync();
                 }
                 if (scenario is SqlOwnershipScenario.Relay or SqlOwnershipScenario.RelaySqlCut
-                    or SqlOwnershipScenario.RelaySessionKill)
+                    or SqlOwnershipScenario.RelaySessionKill or SqlOwnershipScenario.RelayPostCommitKill)
                 {
                     await RunRelayAsync(connectionString, control, direct, fence!, eventId, producerName, stream,
                         streamIncarnation, timeout, scenario);
@@ -347,6 +348,13 @@ internal static class SqlOwnershipTest
         provision.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
         provision.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
         await provision.ExecuteNonQueryAsync();
+
+        if (scenario == SqlOwnershipScenario.RelayPostCommitKill)
+        {
+            await PostCommitSessionKillTest.RunAsync(connectionString, control, direct, store, journal,
+                eventId, producer, stream, incarnation, timeout);
+            return;
+        }
 
         // The SQL-cut mode denies only this test client's confirmation connection after a real broker append.
         var pending = await store.ReadPendingAsync(eventId, default)
