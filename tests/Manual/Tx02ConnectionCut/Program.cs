@@ -82,6 +82,12 @@ if (args is ["--scheduler"])
     return;
 }
 
+if (args is ["--text-admission"])
+{
+    await TextAdmissionScenario.RunAsync();
+    return;
+}
+
 if (args is ["--submission-report"])
 {
     var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")

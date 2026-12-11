@@ -20,8 +20,11 @@ app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));
 app.MapGet("/api/v1/submissions/{submissionId:long}", SubmissionReportEndpoint.Handle);
 app.MapGet("/health/ready", () => Results.Problem(
     title: "Durable admission is not configured", statusCode: 503));
-app.MapPost("/api/v1/internal/admissions", AdmissionEndpoint.Handle)
-    .WithMetadata(new RequestSizeLimitAttribute(160_000));
+app.MapPost("/api/v1/internal/text-admissions", TextAdmissionEndpoint.Handle)
+    .WithMetadata(new RequestSizeLimitAttribute(70_000));
+if (builder.Configuration.GetValue<bool>("Admission:LegacyPartsEnabled"))
+    app.MapPost("/api/v1/internal/admissions", AdmissionEndpoint.Handle)
+        .WithMetadata(new RequestSizeLimitAttribute(160_000));
 app.MapPost("/api/v1/internal/parts/{partId:long}/cancel", CancellationEndpoint.Handle);
 app.MapPost("/api/v1/internal/parts/{partId:long}/refund/{action}", RefundEndpoint.Handle)
     .WithMetadata(new RequestSizeLimitAttribute(1024));

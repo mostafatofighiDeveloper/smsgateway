@@ -34,13 +34,20 @@ public sealed class StorageByteAdmission : Migration
             FROM integration.StreamByteBudgets WITH (HOLDLOCK)
             WHERE Incarnation = @incarnation;
             """);
-        var admit = StoragePhysicalBudget.AdmitDefinition;
-        const string join = "ON cutover.DestinationIncarnation = stream.Incarnation";
-        const string replay = "@replayAllowance = budget.ReplayAllowance";
-        const string guard = "IF @freeAttempts - @replayAllowance <= @pending";
-        if (!admit.Contains(join) || !admit.Contains(replay) || !admit.Contains(guard))
-            throw new InvalidOperationException("The TX01 admission procedure no longer matches the TX14 byte budget migration.");
-        migrationBuilder.Sql(admit
+        migrationBuilder.Sql(AdmitDefinition);
+    }
+
+    internal static string AdmitDefinition
+    {
+        get
+        {
+            var admit = StoragePhysicalBudget.AdmitDefinition;
+            const string join = "ON cutover.DestinationIncarnation = stream.Incarnation";
+            const string replay = "@replayAllowance = budget.ReplayAllowance";
+            const string guard = "IF @freeAttempts - @replayAllowance <= @pending";
+            if (!admit.Contains(join) || !admit.Contains(replay) || !admit.Contains(guard))
+                throw new InvalidOperationException("The TX01 admission procedure no longer matches the TX14 byte budget migration.");
+            return admit
             .Replace("DECLARE @freeAttempts bigint, @replayAllowance bigint;",
                 "DECLARE @freeAttempts bigint, @replayAllowance bigint, @byteAttempts bigint, @slotBytes int;", StringComparison.Ordinal)
             .Replace(join, join + """
@@ -52,7 +59,8 @@ public sealed class StorageByteAdmission : Migration
             .Replace(guard, """
                 IF @slotBytes IS NOT NULL AND (2048 + 512 * @count > @slotBytes OR @byteAttempts - @replayAllowance <= @pending)
                     THROW 51058, 'TX14 byte capacity is unavailable or reserved for drain and replay', 1;
-                """ + "\n" + guard, StringComparison.Ordinal));
+                """ + "\n" + guard, StringComparison.Ordinal);
+        }
     }
 
     protected override void Down(MigrationBuilder migrationBuilder)
