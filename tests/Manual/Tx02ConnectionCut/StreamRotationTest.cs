@@ -3,7 +3,12 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Stream.Client;
+using SmsGateway.Api;
 using SmsGateway.Application;
 using SmsGateway.Infrastructure;
 
@@ -221,9 +226,39 @@ internal static class StreamRotationTest
                         await system.DeleteStream(next);
                         await system.CreateStream(new StreamSpec(next));
                         await WriteMarkerAsync(system, next, nextIncarnation, timeout);
+                        var disabled = new ServiceCollection().AddTx14Materializer(new ConfigurationBuilder().Build());
+                        if (disabled.Any(service => service.ServiceType == typeof(IHostedService)))
+                            throw new InvalidOperationException("TX14 registered without explicit activation.");
+
+                        using (var stopping = CreateHost(initialPosition.Offset, nextIncarnation))
+                        using (var deadline = new CancellationTokenSource(timeout))
+                        {
+                            await stopping.StartAsync(deadline.Token);
+                            var worker = stopping.Services.GetServices<IHostedService>().OfType<BackgroundService>().Single();
+                            await using var owned = new SqlCommand("""
+                                SELECT APPLOCK_TEST('public', @resource, 'Exclusive', 'Session');
+                                """, db);
+                            owned.Parameters.Add("@resource", SqlDbType.NVarChar, 255).Value = "tx02-producer:" + next;
+                            while (Equals(await owned.ExecuteScalarAsync(deadline.Token), 1))
+                                await Task.Delay(25, deadline.Token);
+                            if (worker.ExecuteTask!.IsCompleted)
+                                throw new InvalidOperationException("The worker stopped before host shutdown.");
+                            await stopping.StopAsync(deadline.Token);
+                            await worker.ExecuteTask.WaitAsync(deadline.Token);
+                            if (!Equals(await owned.ExecuteScalarAsync(deadline.Token), 1))
+                                throw new InvalidOperationException("Stopping the host leaked the owner lock.");
+                        }
+                        if (await system.TryQueryOffset(StorageTransferPreflight.ConsumerReference, next) is not null)
+                            throw new InvalidOperationException("Stopping an incomplete batch advanced RabbitMQ.");
+                        Console.WriteLine("TX14_DEFAULT_OFF_AND_HOST_STOP_RELEASED_OWNER_LOCK");
+
                         await PublishFixtureAsync(Encoding.UTF8.GetBytes(eventBeforeTransfer.Envelope));
                         await PublishFixtureAsync(StreamEventPositionReader.EncodeLookupBarrier(Guid.NewGuid()));
                         await materializer.MaterializeBatchAsync(next, newOwner.OriginalConfig, 0, default);
+                        await RunHostToCompletionAsync(initialPosition.Offset + 1, nextIncarnation);
+                        await RunHostToCompletionAsync(initialPosition.Offset, sourceIncarnation);
+                        if (await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != 0)
+                            throw new InvalidOperationException("A wrong ceiling or incarnation advanced RabbitMQ.");
                         try { await SwitchAsync(); throw new InvalidOperationException("Behind consumer was accepted."); }
                         catch (InvalidOperationException error) when (error.Message.Contains("consumer watermark", StringComparison.Ordinal)) { }
                         await RequirePausedAsync();
@@ -249,13 +284,11 @@ internal static class StreamRotationTest
                         catch (InvalidOperationException error) when (error.Message.Contains("consumer watermark", StringComparison.Ordinal)) { }
                         await RequirePausedAsync();
 
-                        var resumed = await new StorageJournalMaterializer(connection).MaterializeBatchAsync(next,
-                            newOwner.OriginalConfig, initialPosition.Offset, default);
-                        if (resumed != initialPosition.Offset
-                            || await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)resumed
+                        await RunHostToCompletionAsync(initialPosition.Offset, nextIncarnation);
+                        if (await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)initialPosition.Offset
                             || await RequireCommittedEffectAsync() != firstEffect)
                             throw new InvalidOperationException("Replay did not restore tracking with the original SQL effect.");
-                        Console.WriteLine("TX14_CONSUMER_DISCONNECTED_AFTER_SQL_COMMIT_REPLAY_RETAINED_ONE_EFFECT");
+                        Console.WriteLine("TX14_RESTARTED_HOST_REPLAYED_ONE_EFFECT_AND_STOPPED_AT_CONFIRMED_OFFSET");
 
                         await using var capacity = new SqlCommand("""
                             UPDATE integration.StreamRelayBudgets SET Reserved = @offset + 2 WHERE Incarnation = @incarnation;
@@ -268,6 +301,41 @@ internal static class StreamRotationTest
                         if (fresh.SubmissionId is null || fresh.IsReplay)
                             throw new InvalidOperationException("Verified destination did not reopen admission.");
                         Console.WriteLine("TX14_DESTINATION_DIVERGENCE_OR_LAG_KEPT_PAUSED_MATCHED_CHECKPOINT_RESUMED");
+
+                        IHost CreateHost(long ceiling, Guid incarnation)
+                        {
+                            var broker = newOwner.OriginalConfig;
+                            var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+                            builder.Logging.AddSimpleConsole();
+                            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                            {
+                                ["ConnectionStrings:SmsGateway"] = connection,
+                                ["Tx14:Enabled"] = "true",
+                                ["Tx14:SourceProducer"] = source,
+                                ["Tx14:SourcePreviousGeneration"] = "1",
+                                ["Tx14:DestinationProducer"] = next,
+                                ["Tx14:DestinationGeneration"] = "1",
+                                ["Tx14:DestinationIncarnation"] = incarnation.ToString(),
+                                ["Tx14:ConfirmedOffset"] = ceiling.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                ["Tx14:Host"] = endpoint.Address.ToString(),
+                                ["Tx14:Port"] = endpoint.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                ["Tx14:VirtualHost"] = broker.VirtualHost,
+                                ["Tx14:User"] = broker.UserName,
+                                ["Tx14:Password"] = broker.Password
+                            });
+                            builder.Services.AddTx14Materializer(builder.Configuration);
+                            return builder.Build();
+                        }
+
+                        async Task RunHostToCompletionAsync(long ceiling, Guid incarnation)
+                        {
+                            using var host = CreateHost(ceiling, incarnation);
+                            using var limit = new CancellationTokenSource(timeout);
+                            await host.StartAsync(limit.Token);
+                            var worker = host.Services.GetServices<IHostedService>().OfType<BackgroundService>().Single();
+                            await worker.ExecuteTask!.WaitAsync(limit.Token);
+                            await host.StopAsync(limit.Token);
+                        }
 
                         async Task<DateTime> RequireCommittedEffectAsync()
                         {

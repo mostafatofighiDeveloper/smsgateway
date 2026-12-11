@@ -30,3 +30,5 @@ TX02 has an explicitly enabled Generic Host worker and SQL-owned Outbox assignme
 TX01 now routes an authenticated customer via integration.AdmissionPublisherRoutes and commits the owner assignment with credit reservation and Outbox. New requests require a usable route. Existing claims replay without a new route check.
 
 TX14 now has a bounded, explicitly invoked Stream materializer. The SQL admission projection and incarnation checkpoint share a transaction. Development RabbitMQ replay recovered broker tracking after a post-commit disconnect. The report and next task are in TX14_STORAGE_PREFLIGHT_REPORT.md and NEXT_TASK.md.
+
+The TX14 transfer materializer can run as an opt-in Generic Host worker for one confirmed range. The API registration ships disabled. Cutover still requires independent TX14 preflight.

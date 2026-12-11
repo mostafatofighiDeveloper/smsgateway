@@ -27,3 +27,14 @@ watermark این پیش‌بررسی آخرین offset انتشار تأییدش
 - `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند. اجرای دوبارهٔ migration تغییری اعمال نکرد.
 
 این مسیر به‌صورت فراخوانی صریح و دسته‌ای اجرا می‌شود. میزبانی خودکار، اثرهای زمان‌بندی/ارسال، بررسی append خارج از ناشر پس از نشانگر و آزمون خرابی میزبان مستقل در این مرحله پوشش ندارند. اعتبارسنجی هویت به نشانگر ابتدای Stream متکی است. اگر checkpoint قدیمیِ فاقد مدرک در RabbitMQ جلو باشد، مصرف تا تطبیق آن متوقف می‌ماند.
+
+## میزبانی مصرف‌کنندهٔ مقصد
+
+Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد را ثبت می‌کند. `SourceProducer`، `SourcePreviousGeneration`، `DestinationProducer`، `DestinationIncarnation`، `DestinationGeneration` و `ConfirmedOffset` دامنه را تعیین می‌کنند. تنظیمات اتصال `Host`، `Port` (پیش‌فرض ۵۵۵۲)، `VirtualHost`، `User` و `Password` تحت `Tx14` و اتصال SQL تحت `ConnectionStrings:SmsGateway` هستند. اعتبارنامه‌ها را از پیکربندی امن بدهید.
+
+در هر دسته، قفل هر دو مالک گرفته می‌شود. تاریخچهٔ تأییدشدهٔ مبدأ متوقف و دارای واگذاری ثبت‌شده، سقف پیکربندی را تعیین می‌کند. نسل و incarnation مقصد و شناسه و offset تک‌تک رویدادهای جابه‌جاشده بررسی می‌شوند. کارگر با رسیدن به سقف یا خطای اعتبارسنجی متوقف می‌شود. بازشدن پذیرش همچنان به پیش‌بررسی مستقل TX14 وابسته است.
+
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-destination` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای اجرا شد. ثبت پیش‌فرض خاموش بود. توقف میزبان حین انتظار، قفل مقصد را آزاد کرد و watermark را جلو نبرد. سقف بالاتر و incarnation اشتباه رد شدند. پس از قطع اتصال در فاصلهٔ commit و ثبت watermark، میزبان تازه تنها اثر SQL را حفظ کرد، watermark را به موقعیت تأییدشدهٔ ۱ رساند و متوقف شد. پیش‌بررسی مستقل سپس پذیرش را باز کرد.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --sql-stream-rotation` رگرسیون گردش عادی را گذراند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر هشدار و خطا موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
+
+این کارگر برای یک بازهٔ ثابتِ انتقال است. تاریخچهٔ بازه و نشانگر پایانی باید پیش از ثبت watermark روی مقصد کپی شده باشند. در آزمون اولیه، درج داده بعد از ثبت watermark کارگزار باعث شکاف offset شد و پیش‌بررسی آن را رد کرد. سناریوی نهایی ابتدا کپی بازه را کامل کرد. پوشش دریافت پیوسته پس از cutover و توپولوژی چندمیزبانه باز است.

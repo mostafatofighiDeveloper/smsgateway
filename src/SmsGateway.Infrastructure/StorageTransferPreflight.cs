@@ -112,7 +112,7 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
             throw new InvalidOperationException("Live RabbitMQ fencing evidence does not match the SQL handoff.");
     }
 
-    private static async Task<(string Node, List<(Guid Id, long Offset)> Events)> ReadStateAsync(SqlConnection sql,
+    internal static async Task<(string Node, List<(Guid Id, long Offset)> Events)> ReadStateAsync(SqlConnection sql,
         string producer, ActiveStreamPublisher authority, long prior, CancellationToken token)
     {
         await using var tx = (SqlTransaction)await sql.BeginTransactionAsync(IsolationLevel.Serializable, token);

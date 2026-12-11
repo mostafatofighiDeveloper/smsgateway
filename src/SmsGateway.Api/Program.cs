@@ -4,6 +4,7 @@ using SmsGateway.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddTx02Relay(builder.Configuration);
+builder.Services.AddTx14Materializer(builder.Configuration);
 builder.Services.AddDlrProcessing(builder.Configuration);
 if (builder.Configuration.GetValue<bool>("Settlement:Enabled"))
 {

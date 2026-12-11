@@ -7,9 +7,38 @@ using RabbitMQ.Stream.Client;
 
 namespace SmsGateway.Infrastructure;
 
+public sealed record StorageMaterializationScope(string SourceProducer, long SourcePreviousGeneration,
+    string DestinationProducer, Guid DestinationIncarnation, long DestinationGeneration, long ConfirmedOffset);
+
 /// <summary>Materializes a bounded range of confirmed admissions for one journal incarnation.</summary>
 public sealed class StorageJournalMaterializer(string connectionString)
 {
+    public async Task<long> MaterializeTransferBatchAsync(StorageMaterializationScope scope, StreamSystemConfig config,
+        CancellationToken token)
+    {
+        if (scope.SourceProducer == scope.DestinationProducer)
+            throw new InvalidOperationException("The transfer source and destination must differ.");
+        var locks = new SqlPublishingIdStore(connectionString);
+        var order = new[] { scope.SourceProducer, scope.DestinationProducer }.Order(StringComparer.Ordinal).ToArray();
+        await using var first = await locks.AcquireProducerAsync(order[0], token);
+        await using var second = await locks.AcquireProducerAsync(order[1], token);
+        var destination = await ReadAuthorityAsync(scope.DestinationProducer, token);
+        if (destination.Incarnation != scope.DestinationIncarnation || destination.Generation != scope.DestinationGeneration)
+            throw new InvalidOperationException("The destination does not match the configured incarnation and generation.");
+        var source = await ReadAuthorityAsync(scope.SourceProducer, token);
+        if (source.Incarnation == destination.Incarnation || source.ScopeId == destination.ScopeId)
+            throw new InvalidOperationException("The transfer must use distinct source and destination authorities.");
+        await using var db = new SqlConnection(connectionString);
+        await db.OpenAsync(token);
+        var evidence = await StorageTransferPreflight.ReadStateAsync(db, scope.SourceProducer,
+            source, scope.SourcePreviousGeneration, token);
+        if (evidence.Events[^1].Offset != scope.ConfirmedOffset)
+            throw new InvalidOperationException("The configured ceiling differs from the confirmed source watermark.");
+
+        return await MaterializeAsync(scope.DestinationProducer, destination, config, scope.ConfirmedOffset,
+            evidence.Events.ToDictionary(item => item.Offset, item => item.Id), null, token);
+    }
+
     public Task<long> MaterializeBatchAsync(string producer, StreamSystemConfig config, long targetOffset,
         CancellationToken token) => MaterializeBatchAsync(producer, config, targetOffset, null, token);
 
@@ -18,9 +47,18 @@ public sealed class StorageJournalMaterializer(string connectionString)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(targetOffset);
         await using var producerLock = await new SqlPublishingIdStore(connectionString).AcquireProducerAsync(producer, token);
-        var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
-        var authority = await authorities.ReadActiveStreamAsync(producer, token)
-            ?? throw new InvalidOperationException("The journal has no active SQL authority.");
+        var authority = await ReadAuthorityAsync(producer, token);
+        return await MaterializeAsync(producer, authority, config, targetOffset, null, afterCommit, token);
+    }
+
+    private async Task<ActiveStreamPublisher> ReadAuthorityAsync(string producer, CancellationToken token) =>
+        await new SqlStreamPublisherAuthorityStore(connectionString).ReadActiveStreamAsync(producer, token)
+        ?? throw new InvalidOperationException("The journal has no active SQL authority.");
+
+    private async Task<long> MaterializeAsync(string producer, ActiveStreamPublisher authority, StreamSystemConfig config,
+        long targetOffset, IReadOnlyDictionary<long, Guid>? confirmedOffsets, Func<StreamSystem, Task>? afterCommit,
+        CancellationToken token)
+    {
         if (config.VirtualHost != authority.VirtualHost
             || config.UserName != RabbitMqPublisherHandoff.OwnerUser(authority.ScopeId, authority.Generation))
             throw new InvalidOperationException("The journal credential does not match the SQL authority.");
@@ -48,8 +86,8 @@ public sealed class StorageJournalMaterializer(string connectionString)
 
             var start = brokerOffset + 1;
             var end = start + Math.Min(targetOffset - start, 127);
-            var effects = await ReadBatchAsync(broker, authority, start, end, token);
-            if (await authorities.ReadActiveStreamAsync(producer, token) != authority)
+            var effects = await ReadBatchAsync(broker, authority, start, end, confirmedOffsets, token);
+            if (await ReadAuthorityAsync(producer, token) != authority)
                 throw new InvalidOperationException("The SQL journal authority changed during materialization.");
             await CommitAsync(db, authority.Incarnation, committed, end, effects, token);
             if (afterCommit is not null)
@@ -70,7 +108,7 @@ public sealed class StorageJournalMaterializer(string connectionString)
     }
 
     private async Task<HashSet<Guid>> ReadBatchAsync(StreamSystem broker, ActiveStreamPublisher authority,
-        long start, long end, CancellationToken token)
+        long start, long end, IReadOnlyDictionary<long, Guid>? confirmedOffsets, CancellationToken token)
     {
         var result = new TaskCompletionSource<HashSet<Guid>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var effects = new HashSet<Guid>();
@@ -98,7 +136,8 @@ public sealed class StorageJournalMaterializer(string connectionString)
                             throw new InvalidDataException("A journal entry must be an object.");
                         if (entry.TryGetProperty("tx02LookupBarrier", out var barrier))
                         {
-                            if (barrier.ValueKind != JsonValueKind.String || !barrier.TryGetGuid(out var barrierId)
+                            if (confirmedOffsets?.ContainsKey(next) == true
+                                || barrier.ValueKind != JsonValueKind.String || !barrier.TryGetGuid(out var barrierId)
                                 || !bytes.AsSpan().SequenceEqual(StreamEventPositionReader.EncodeLookupBarrier(barrierId)))
                                 throw new InvalidDataException("An invalid journal barrier cannot advance progress.");
                         }
@@ -107,6 +146,9 @@ public sealed class StorageJournalMaterializer(string connectionString)
                             if (!entry.TryGetProperty("eventId", out var id)
                                 || id.ValueKind != JsonValueKind.String || !id.TryGetGuid(out var eventId))
                                 throw new InvalidDataException("The journal entry has no valid event ID.");
+                            if (confirmedOffsets is not null &&
+                                (!confirmedOffsets.TryGetValue(next, out var expected) || expected != eventId))
+                                throw new InvalidDataException("The journal event does not match the transfer scope and offset.");
                             var publication = await publications.ReadConfirmedAsync(eventId, limit.Token);
                             if (publication is not { SchemaVersion: 1 }
                                 || !bytes.AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(publication.Envelope)))
