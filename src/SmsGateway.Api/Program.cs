@@ -1,9 +1,16 @@
 using Microsoft.AspNetCore.Mvc;
 using SmsGateway.Api;
+using SmsGateway.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddTx02Relay(builder.Configuration);
 builder.Services.AddDlrProcessing(builder.Configuration);
+if (builder.Configuration.GetValue<bool>("Settlement:Enabled"))
+{
+    builder.Services.AddSingleton(new SqlSettlementPump(builder.Configuration.GetConnectionString("SmsGateway")
+        ?? throw new InvalidOperationException("The settlement SQL connection is required.")));
+    builder.Services.AddHostedService<SettlementWorker>();
+}
 var app = builder.Build();
 app.MapDlrSimulator();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));

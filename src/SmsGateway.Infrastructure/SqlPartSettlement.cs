@@ -6,7 +6,7 @@ namespace SmsGateway.Infrastructure;
 public sealed class SqlPartSettlement(string connectionString)
 {
     public async Task<bool> CaptureAsync(long authorizedCustomer, long partId, Guid operationId, Guid evidenceId,
-        CancellationToken token)
+        CancellationToken token, bool automatic = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(authorizedCustomer);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(partId);
@@ -22,6 +22,7 @@ public sealed class SqlPartSettlement(string connectionString)
         command.Parameters.Add("@Part", SqlDbType.BigInt).Value = partId;
         command.Parameters.Add("@Operation", SqlDbType.UniqueIdentifier).Value = operationId;
         command.Parameters.Add("@Evidence", SqlDbType.UniqueIdentifier).Value = evidenceId;
+        command.Parameters.Add("@Automatic", SqlDbType.Bit).Value = automatic;
         return await command.ExecuteScalarAsync(token) is bool posted
             ? posted : throw new InvalidDataException("Capture did not return an outcome.");
     }

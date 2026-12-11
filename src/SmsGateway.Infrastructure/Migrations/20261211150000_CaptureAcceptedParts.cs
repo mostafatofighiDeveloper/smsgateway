@@ -40,8 +40,24 @@ public sealed class CaptureAcceptedParts : Migration
             CREATE TRIGGER customer.TR_SettlementPolicy_Immutable ON customer.SettlementPolicies INSTEAD OF UPDATE, DELETE AS
                 THROW 51020, 'Use a new settlement policy version', 1;
             """);
+        migrationBuilder.Sql(CaptureDefinition);
         migrationBuilder.Sql("""
-            CREATE PROCEDURE messaging.CaptureAcceptedPart
+            CREATE TRIGGER customer.TR_Release_RejectCaptured
+            ON customer.AdmissionReleasePostings AFTER INSERT AS
+            BEGIN
+                IF EXISTS (SELECT 1 FROM inserted i JOIN customer.AdmissionCapturePostings c ON c.PartId = i.PartId)
+                    THROW 51090, 'Captured parts cannot be released', 1;
+                IF EXISTS (SELECT 1 FROM inserted i JOIN customer.AdmissionHoldPostings h ON h.SubmissionId = i.SubmissionId
+                    WHERE h.AmountMinor <
+                        (SELECT SUM(CONVERT(decimal(38,0), r.AmountMinor)) FROM customer.AdmissionReleasePostings r WHERE r.SubmissionId = i.SubmissionId)
+                        + COALESCE((SELECT SUM(CONVERT(decimal(38,0), c.AmountMinor)) FROM customer.AdmissionCapturePostings c WHERE c.SubmissionId = i.SubmissionId), 0))
+                    THROW 51092, 'Release exceeds remaining hold', 1;
+            END;
+            """);
+    }
+
+    internal const string CaptureDefinition = """
+            CREATE OR ALTER PROCEDURE messaging.CaptureAcceptedPart
                 @Operation uniqueidentifier, @Customer bigint, @Part bigint, @Evidence uniqueidentifier
             AS
             BEGIN
@@ -92,21 +108,7 @@ public sealed class CaptureAcceptedParts : Migration
                 COMMIT;
                 SELECT CAST(1 AS bit);
             END;
-            """);
-        migrationBuilder.Sql("""
-            CREATE TRIGGER customer.TR_Release_RejectCaptured
-            ON customer.AdmissionReleasePostings AFTER INSERT AS
-            BEGIN
-                IF EXISTS (SELECT 1 FROM inserted i JOIN customer.AdmissionCapturePostings c ON c.PartId = i.PartId)
-                    THROW 51090, 'Captured parts cannot be released', 1;
-                IF EXISTS (SELECT 1 FROM inserted i JOIN customer.AdmissionHoldPostings h ON h.SubmissionId = i.SubmissionId
-                    WHERE h.AmountMinor <
-                        (SELECT SUM(CONVERT(decimal(38,0), r.AmountMinor)) FROM customer.AdmissionReleasePostings r WHERE r.SubmissionId = i.SubmissionId)
-                        + COALESCE((SELECT SUM(CONVERT(decimal(38,0), c.AmountMinor)) FROM customer.AdmissionCapturePostings c WHERE c.SubmissionId = i.SubmissionId), 0))
-                    THROW 51092, 'Release exceeds remaining hold', 1;
-            END;
-            """);
-    }
+            """;
 
     protected override void Down(MigrationBuilder migrationBuilder) => migrationBuilder.Sql("""
         IF EXISTS (SELECT 1 FROM customer.AdmissionCapturePostings)

@@ -151,7 +151,7 @@ foreach (var index in new[] { 4, 5 })
 }
 await RejectAsync(51087, () => cancel.CancelAsync(long.MaxValue, attempts[0].PartId, Guid.NewGuid(), token));
 var capture = new SqlPartSettlement(connectionString);
-var captureId = Guid.NewGuid();
+var captureId = acceptedEvidence;
 await RejectAsync(51091, () => capture.CaptureAsync(customer, attempts[3].PartId, Guid.NewGuid(), ambiguousEvidence, token));
 await RejectAsync(51090, () => capture.CaptureAsync(customer, attempts[0].PartId, Guid.NewGuid(), acceptedEvidence, token));
 await using (var follower = new SqlConnection(connectionString))
@@ -181,6 +181,25 @@ await using (var follower = new SqlConnection(connectionString))
 if (await capture.CaptureAsync(customer, attempts[5].PartId, captureId, acceptedEvidence, token))
     throw new InvalidOperationException("Capture replay posted again.");
 await RejectAsync(51090, () => capture.CaptureAsync(customer, attempts[5].PartId, Guid.NewGuid(), acceptedEvidence, token));
+var pump = new SqlSettlementPump(connectionString);
+await using (var job = new SqlCommand("""
+    SELECT COUNT(*) FROM customer.SettlementJobs WHERE EvidenceId = @evidence AND CompletedAt IS NULL;
+    """, sql))
+{
+    job.Parameters.Add("@evidence", SqlDbType.UniqueIdentifier).Value = acceptedEvidence;
+    job.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
+    if (await job.ExecuteScalarAsync(token) is not 1)
+        throw new InvalidOperationException("The accepted result did not leave a durable pending job.");
+    await pump.RunOnceAsync(token);
+    if (await job.ExecuteScalarAsync(token) is not 1)
+        throw new InvalidOperationException("A disabled policy was processed.");
+    job.CommandText = "INSERT customer.AutomaticSettlementPolicies VALUES (1000000000 + @customer);";
+    await job.ExecuteNonQueryAsync(token);
+    await pump.RunOnceAsync(token);
+    job.CommandText = "SELECT COUNT(*) FROM customer.SettlementJobs WHERE EvidenceId = @evidence AND CompletedAt IS NOT NULL;";
+    if (await job.ExecuteScalarAsync(token) is not 1)
+        throw new InvalidOperationException("Restart did not acknowledge the already-captured job.");
+}
 await using var verify = new SqlCommand("""
     SELECT (SELECT COUNT(*) FROM customer.AdmissionReleasePostings WHERE SubmissionId = @submission),
            (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId = @customer),
@@ -199,6 +218,7 @@ if (!await proof.ReadAsync(token) || proof.GetInt32(0) != 4 || proof.GetInt64(1)
     throw new InvalidOperationException("TX10 release count, balance, or ledger mismatch.");
 Console.WriteLine("TX12_FOUR_SQL_RACES_VERIFIED_TX10_FOUR_UNIQUE_BALANCED_RELEASES_AVAILABLE_98");
 Console.WriteLine("TX09_CAPTURE_RELEASE_RACE_REPLAY_AMBIGUOUS_VERIFIED_ONE_BALANCED_CAPTURE");
+Console.WriteLine("TX06_SETTLEMENT_QUEUE_DISABLED_POLICY_AND_POST_CAPTURE_RESTART_VERIFIED");
 
 static async Task RejectAsync(int number, Func<Task> run)
 {
