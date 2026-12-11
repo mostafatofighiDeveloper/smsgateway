@@ -66,9 +66,10 @@ await using (var rows = await seed.ExecuteReaderAsync(token))
     }
 }
 if (attempts.Count != 6) throw new InvalidOperationException("Incomplete SQL fixture.");
-if (args is ["--failover"])
+if (args is ["--failover"] or ["--failover-http"])
 {
-    await ProviderFailoverScenario.RunAsync(connectionString, sql, customer, owner, provider, attempts, token);
+    await ProviderFailoverScenario.RunAsync(connectionString, sql, customer, owner, provider, attempts, token,
+        http: args[0] == "--failover-http");
     return;
 }
 

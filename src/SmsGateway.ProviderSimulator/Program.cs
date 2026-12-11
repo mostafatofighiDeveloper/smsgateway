@@ -42,6 +42,23 @@ app.MapPost("/submit", async (HttpContext context, SimulatedSubmission request, 
         || !CryptographicOperations.FixedTimeEquals(expected, SHA256.HashData(Encoding.UTF8.GetBytes(authorization[7..]))))
         return Results.Unauthorized();
     if (request.RequestId == Guid.Empty) return Results.BadRequest();
+    var fault = context.Request.Headers["X-Simulator-Scenario"].ToString();
+    if (fault.Length != 0)
+    {
+        if (!settings.EnableFaultScenarios) return Results.BadRequest();
+        switch (fault)
+        {
+            case "reject":
+                return Results.Json(new { code = "definitive_nonacceptance", request.RequestId }, statusCode: 422);
+            case "timeout":
+                await Task.Delay(TimeSpan.FromSeconds(5), token);
+                return Results.StatusCode(503);
+            case "malformed":
+                return Results.Text("{invalid-json", "application/json", statusCode: 202);
+            default:
+                return Results.BadRequest();
+        }
+    }
 
     var admission = queue.Submit(request.RequestId);
     if (admission.Status == 429) context.Response.Headers.RetryAfter = "1";

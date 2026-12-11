@@ -13,6 +13,7 @@ internal sealed record SimulatorSettings
     public int MaxPending { get; init; } = 128;
     public int Workers { get; init; } = 2;
     public int MaxCallbackAttempts { get; init; } = 4;
+    public bool EnableFaultScenarios { get; init; }
 
     public void Validate()
     {
