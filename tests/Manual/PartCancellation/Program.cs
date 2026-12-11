@@ -1,6 +1,7 @@
 using System.Data;
 using System.Diagnostics;
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SmsGateway.Application;
 using SmsGateway.Domain;
@@ -243,15 +244,37 @@ async Task VerifyRefundAsync()
     var operation = Guid.NewGuid();
     var requester = Guid.NewGuid();
     var approver = Guid.NewGuid();
-    await RejectAsync(51094, () => refund.RefundAsync(customer, part, operation, 1, reason, token));
+    await RejectAsync(51094, () => refund.RecordDecisionAsync(customer, part, operation, 1, reason, requester, false, token));
+    var processor = new SqlDlrProcessor(connectionString);
+    var failed = new DlrReceipt(Guid.NewGuid(), provider, JsonSerializer.SerializeToUtf8Bytes(
+        new { externalId = code, providerEventId = code, outcome = "Failed" }), DateTime.UtcNow);
+    if (await processor.StoreAndApplyAsync(failed, token) != DlrProcessingState.Linked
+        || await processor.StoreAndApplyAsync(failed, token) != DlrProcessingState.Linked
+        || await processor.StoreAndApplyAsync(failed with { ReceiptId = Guid.NewGuid() }, token) != DlrProcessingState.Duplicate)
+        throw new InvalidOperationException("Failed DLR replay did not preserve its identity.");
+    var full = args.Contains("--refund-full", StringComparer.Ordinal);
     await using var check = new SqlCommand("""
-        INSERT customer.RefundPolicies VALUES (1000000000 + @customer, 'DevelopmentTest', 2);
+        SELECT COUNT(*) FROM customer.RefundReviews WHERE PartId = @part
+            AND NOT EXISTS (SELECT 1 FROM customer.AdmissionRefundLedger WHERE PartId = @part);
         """, sql);
     check.Parameters.Add("@customer", SqlDbType.BigInt).Value = customer;
     check.Parameters.Add("@submission", SqlDbType.BigInt).Value = submission;
+    check.Parameters.Add("@part", SqlDbType.BigInt).Value = part;
+    if (await check.ExecuteScalarAsync(token) is not 1)
+        throw new InvalidOperationException("Failed DLR did not leave exactly one review with no refund.");
+    check.CommandText = "INSERT customer.RefundPartScopes VALUES (@part, 'Transactional', 1, 1);";
     await check.ExecuteNonQueryAsync(token);
+    var rules = new SqlRefundRules(connectionString);
+    await rules.PublishAsync(customer, approver, 1000000000 + customer, provider, "Transactional", 1, "Expired",
+        10000, 3, DateTime.UtcNow.AddDays(-2), DateTime.UtcNow.AddDays(-1), true, null, token);
+    await rules.PublishAsync(customer, approver, 1000000000 + customer, provider, "Transactional", 99, reason,
+        10000, 3, DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow.AddDays(1), true, null, token);
+    await RejectAsync(51094, () => refund.RecordDecisionAsync(customer, part, operation, 1, reason, requester, false, token));
+    await RejectAsync(51094, () => refund.RecordDecisionAsync(customer, part, operation, 1, "Expired", requester, false, token));
+    await rules.PublishAsync(customer, approver, 1000000000 + customer, provider, "Transactional", 1, reason,
+        full ? 10000 : 6667, 3, DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow.AddDays(1), true, null, token);
     await RejectAsync(51094, () => refund.RefundAsync(customer, attempts[3].PartId, operation, 1, reason, token));
-    await RejectAsync(51094, () => refund.RefundAsync(customer, part, operation, 1, "OtherReason", token));
+    await RejectAsync(51094, () => refund.RecordDecisionAsync(customer, part, operation, 1, "OtherReason", requester, false, token));
     await RejectAsync(51087, () => refund.RefundAsync(long.MaxValue, part, operation, 1, reason, token));
     await RejectAsync(51096, () => SubmitAsync(operation));
     await refund.RecordDecisionAsync(customer, part, operation, 1, reason, requester, false, token);
@@ -259,7 +282,7 @@ async Task VerifyRefundAsync()
     await RejectAsync(51096, () => refund.RecordDecisionAsync(customer, part, operation, 1, reason, requester, true, token));
     await refund.RecordDecisionAsync(customer, part, operation, 1, reason, approver, true, token);
     await RejectAsync(51096, () => refund.RefundAsync(customer, part, operation, 2, reason, token));
-    foreach (var amount in new[] { 4, 3 })
+    foreach (var amount in full ? new[] { 4 } : new[] { 4, 3 })
     {
         var excessive = await ApproveAsync(amount);
         await RejectAsync(51095, () => refund.RefundAsync(customer, part, excessive, amount, reason, token));
@@ -268,8 +291,20 @@ async Task VerifyRefundAsync()
     var replay = await Task.WhenAll(SubmitAsync(operation), SubmitAsync(operation));
     if (replay.Count(posted => posted) != 1) throw new InvalidOperationException("Duplicate refund posted twice.");
     await RejectAsync(51088, () => refund.RefundAsync(customer, part, operation, 2, reason, token));
-    var firstRemaining = await ApproveAsync(1);
-    var secondRemaining = await ApproveAsync(1);
+    var remaining = full ? 2 : 1;
+    var firstRemaining = await ApproveAsync(remaining);
+    var secondRemaining = await ApproveAsync(remaining);
+    await using (var tx = (SqlTransaction)await sql.BeginTransactionAsync(token))
+    {
+        await using var rollback = new SqlCommand("messaging.RefundCapturedPart", sql, tx) { CommandType = CommandType.StoredProcedure };
+        rollback.Parameters.Add("@Operation", SqlDbType.UniqueIdentifier).Value = firstRemaining;
+        rollback.Parameters.Add("@Customer", SqlDbType.BigInt).Value = customer;
+        rollback.Parameters.Add("@Part", SqlDbType.BigInt).Value = part;
+        rollback.Parameters.Add("@Amount", SqlDbType.BigInt).Value = remaining;
+        rollback.Parameters.Add("@Reason", SqlDbType.VarChar, 64).Value = reason;
+        if (await rollback.ExecuteScalarAsync(token) is not true) throw new InvalidOperationException("Rollback fixture did not post.");
+        await tx.RollbackAsync(token);
+    }
     var competing = await Task.WhenAll(TryRemainingAsync(firstRemaining), TryRemainingAsync(secondRemaining));
     if (competing.Count(posted => posted) != 1) throw new InvalidOperationException("Remaining refund was not serialized.");
     check.CommandText = """
@@ -280,9 +315,9 @@ async Task VerifyRefundAsync()
         """;
     await using var evidence = await check.ExecuteReaderAsync(token);
     if (!await evidence.ReadAsync(token) || evidence.GetInt32(0) != 4 || evidence.GetInt64(1) != 0
-        || evidence.GetInt64(2) != 2 || evidence.GetInt64(3) != 96)
+        || evidence.GetInt64(2) != 1 + remaining || evidence.GetInt64(3) != 95 + remaining)
         throw new InvalidOperationException("Refund ledger and available credit diverged.");
-    Console.WriteLine("TX11_CONCURRENT_REPLAY_AND_REFUND_CAP_VERIFIED");
+    Console.WriteLine($"TX11_{(full ? "FULL" : "PARTIAL")}_REPLAY_CONCURRENCY_CAP_ROLLBACK_VERIFIED");
 
     Task<bool> SubmitAsync(Guid id) => refund.RefundAsync(customer, part, id, 1, reason, token);
     async Task<Guid> ApproveAsync(long amount)
@@ -295,7 +330,7 @@ async Task VerifyRefundAsync()
 
     async Task<bool> TryRemainingAsync(Guid id)
     {
-        try { return await SubmitAsync(id); }
+        try { return await refund.RefundAsync(customer, part, id, remaining, reason, token); }
         catch (SqlException error) when (error.Number == 51095) { return false; }
     }
 }

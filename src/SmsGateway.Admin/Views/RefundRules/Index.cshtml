@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8"><title>سیاست‌های برگشت اعتبار</title></head>
+<body>
+<main>
+<h1>سیاست‌های برگشت اعتبار</h1>
+<form method="post">
+    @Html.AntiForgeryToken()
+    <p><label>توکن ناشر <input type="password" name="credential" required maxlength="64" autocomplete="off"></label></p>
+    <p><label for="definition">تعریف نسخه به صورت JSON</label></p>
+    <textarea id="definition" name="definition" dir="ltr" rows="12" cols="65" maxlength="4096"></textarea>
+    <p>برای مشاهدهٔ نسخه‌ها، تعریف را خالی بگذارید.</p>
+    <button type="submit">ارسال به API</button>
+    <button type="submit" name="reviews" value="true">نمایش موارد بررسی</button>
+</form>
+@if (ViewData["Result"] is string result)
+{
+    <pre dir="ltr">@result</pre>
+}
+</main>
+</body>
+</html>

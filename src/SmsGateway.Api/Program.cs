@@ -21,4 +21,8 @@ app.MapPost("/api/v1/internal/admissions", AdmissionEndpoint.Handle)
 app.MapPost("/api/v1/internal/parts/{partId:long}/cancel", CancellationEndpoint.Handle);
 app.MapPost("/api/v1/internal/parts/{partId:long}/refund/{action}", RefundEndpoint.Handle)
     .WithMetadata(new RequestSizeLimitAttribute(1024));
+app.MapGet("/api/v1/internal/refund-rules", RefundRulesEndpoint.List);
+app.MapGet("/api/v1/internal/refund-rules/reviews", RefundRulesEndpoint.Reviews);
+app.MapPost("/api/v1/internal/refund-rules", RefundRulesEndpoint.Publish)
+    .WithMetadata(new RequestSizeLimitAttribute(4096));
 app.Run();
