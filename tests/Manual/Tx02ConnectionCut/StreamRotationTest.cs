@@ -39,7 +39,12 @@ internal static class StreamRotationTest
         await ProvisionSqlAsync(db, oldOwner, authorities, source, sourceIncarnation,
             capacity: sourceCapacity, replayAllowance: replayAllowance ?? 1);
         await ProvisionSqlAsync(db, newOwner, authorities, next, nextIncarnation, capacity: byteScenario is null ? 50 : 200);
-        var destinationSpec = byteScenario is null ? new StreamSpec(next) : Tx14ByteCapacityTest.CreateSpec(next, byteScenario);
+        var destinationSpec = byteScenario switch
+        {
+            null => new StreamSpec(next),
+            "--tx14-byte-operational" => new StreamSpec(next) { MaxLengthBytes = 1_048_576 },
+            _ => Tx14ByteCapacityTest.CreateSpec(next, byteScenario)
+        };
 
         await using var setup = new SqlCommand("""
             INSERT customer.Tenants(Code, DisplayName) VALUES (@producer, N'TX02 rotation fixture');
@@ -388,6 +393,12 @@ internal static class StreamRotationTest
                             await probe.Close();
                         }
                         finally { await publisher.Close(); }
+                        if (byteScenario == "--tx14-byte-operational")
+                        {
+                            await Tx14OperationalByteTest.RunAsync(connection, db, system, next, nextIncarnation,
+                                newOwner.OriginalConfig, endpoint, timeout, AdmitAsync);
+                            return;
+                        }
                         if (byteScenario is not null)
                         {
                             await Tx14ByteCapacityTest.RunAsync(connection, db, system, next, nextIncarnation,

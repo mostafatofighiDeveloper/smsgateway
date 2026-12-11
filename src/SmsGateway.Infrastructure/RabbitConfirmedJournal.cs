@@ -24,11 +24,13 @@ public sealed class RabbitConfirmedJournal(string producerName, StreamSystemConf
             await reader.VerifyIncarnationAsync(authority.Stream, authority.Incarnation, cancellationToken);
             int? physicalSlots = authority.CutoverBarrierOffset is null ? null
                 : await reader.ReadPhysicalSlotsAsync(authority.Stream, cancellationToken);
-            await budget.ReserveAttemptAsync(producerName, authority, publication.EventId, physicalSlots, cancellationToken);
+            var payload = Encoding.UTF8.GetBytes(publication.Envelope);
+            await budget.ReserveAttemptAsync(producerName, authority, publication.EventId, physicalSlots, payload.Length,
+                cancellationToken);
             var id = await publishingIds.GetOrAllocateAsync(publication.EventId, producerName,
                 authority.Stream, cancellationToken);
             await SendConfirmedAsync(system, authority.Stream, producerName, (ulong)id,
-                Encoding.UTF8.GetBytes(publication.Envelope), cancellationToken);
+                payload, cancellationToken);
 
             // A confirmed append from an unnamed publisher bounds the lookup without advancing the event sequence.
             var barrier = Guid.NewGuid();

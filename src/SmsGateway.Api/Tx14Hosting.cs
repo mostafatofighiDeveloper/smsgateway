@@ -70,11 +70,15 @@ internal sealed class Tx14MaterializerWorker(Func<CancellationToken, Task<long>>
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                if (await runBatch(stoppingToken) == ceiling)
+                try
                 {
-                    logger.LogInformation("TX14 reached the confirmed offset and stopped.");
-                    return;
+                    if (await runBatch(stoppingToken) == ceiling)
+                    {
+                        logger.LogInformation("TX14 reached the confirmed offset and stopped.");
+                        return;
+                    }
                 }
+                catch (StreamByteCapacityException) { await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken); }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

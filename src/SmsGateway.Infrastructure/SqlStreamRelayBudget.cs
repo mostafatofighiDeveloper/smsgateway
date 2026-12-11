@@ -5,14 +5,15 @@ using RabbitMQ.Stream.Client;
 namespace SmsGateway.Infrastructure;
 
 public sealed class StreamRelayCapacityException() : InvalidOperationException("The TX02 journal capacity has been reserved.");
+public sealed class StreamByteCapacityException() : InvalidOperationException("The TX14 byte observation or capacity is unavailable.");
 
 public sealed class SqlStreamRelayBudget(string connectionString)
 {
     public async Task ReserveAttemptAsync(string producer, ActiveStreamPublisher authority, Guid eventId, CancellationToken token)
-        => await ReserveAttemptAsync(producer, authority, eventId, null, token);
+        => await ReserveAttemptAsync(producer, authority, eventId, null, null, token);
 
     internal async Task ReserveAttemptAsync(string producer, ActiveStreamPublisher authority, Guid eventId,
-        int? physicalSlots, CancellationToken token)
+        int? physicalSlots, int? payloadBytes, CancellationToken token)
     {
         var physical = authority.CutoverBarrierOffset is not null;
         if (physical != physicalSlots.HasValue)
@@ -21,6 +22,7 @@ public sealed class SqlStreamRelayBudget(string connectionString)
         await connection.OpenAsync(token);
         if (physicalSlots is int observed)
             await ReconcileAsync(connection, producer, authority, observed, token);
+        await using var tx = physical ? (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, token) : null;
         await using var command = new SqlCommand("""
             SET NOCOUNT ON;
             UPDATE budget SET Reserved += @cost
@@ -39,7 +41,7 @@ public sealed class SqlStreamRelayBudget(string connectionString)
             ELSE IF EXISTS (SELECT 1 FROM integration.StreamRelayBudgets
                 WHERE Incarnation = @incarnation AND Reserved > Capacity - @cost) SELECT 0;
             ELSE SELECT -1;
-            """, connection);
+            """, connection, tx);
         command.Parameters.Add("@producer", SqlDbType.NVarChar, 128).Value = producer;
         command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
         command.Parameters.Add("@generation", SqlDbType.BigInt).Value = authority.Generation;
@@ -47,10 +49,31 @@ public sealed class SqlStreamRelayBudget(string connectionString)
         command.Parameters.Add("@cost", SqlDbType.Int).Value = physical ? 4 : 2;
         switch ((int?)await command.ExecuteScalarAsync(token))
         {
-            case 1: return;
+            case 1: break;
             case 0: throw new StreamRelayCapacityException();
             default: throw new InvalidOperationException("TX02 requires a current authority, an assigned pending event and a provisioned stream budget.");
         }
+        if (tx is null)
+            return;
+        await using var bytes = new SqlCommand("""
+            SET NOCOUNT ON;
+            DECLARE @slot int, @available bigint;
+            SELECT @slot = SlotBytes, @available = AvailableBytes
+            FROM integration.StreamByteHeadroom(@incarnation, @generation);
+            IF @slot IS NOT NULL AND (@payload IS NULL OR @payload + 1024 > @slot OR @available < 4 * @slot)
+                SELECT 0;
+            ELSE
+            BEGIN
+                UPDATE integration.StreamByteBudgets SET ReservedBytes += 4 * @slot WHERE Incarnation = @incarnation;
+                SELECT 1;
+            END;
+            """, connection, tx);
+        bytes.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
+        bytes.Parameters.Add("@generation", SqlDbType.BigInt).Value = authority.Generation;
+        bytes.Parameters.Add("@payload", SqlDbType.Int).Value = (object?)payloadBytes ?? DBNull.Value;
+        if ((int?)await bytes.ExecuteScalarAsync(token) != 1)
+            throw new StreamByteCapacityException();
+        await tx.CommitAsync(token);
     }
 
     public async Task ReconcileDestinationAsync(string producer, StreamSystemConfig config, CancellationToken token)
@@ -118,8 +141,17 @@ public sealed class SqlStreamRelayBudget(string connectionString)
                 SELECT 0;
             ELSE
             BEGIN
-                UPDATE integration.StreamRelayBudgets SET Reserved = @floor + 2 WHERE Incarnation = @incarnation;
-                SELECT 1;
+                DECLARE @slot int, @available bigint;
+                SELECT @slot = SlotBytes, @available = AvailableBytes
+                FROM integration.StreamByteHeadroom(@incarnation, @generation);
+                IF @slot IS NOT NULL AND @available < @slot * (2 + 4 * (@pending + @replay))
+                    SELECT 2;
+                ELSE
+                BEGIN
+                    UPDATE integration.StreamRelayBudgets SET Reserved = @floor + 2 WHERE Incarnation = @incarnation;
+                    UPDATE integration.StreamByteBudgets SET ReservedBytes += 2 * @slot WHERE Incarnation = @incarnation;
+                    SELECT 1;
+                END;
             END;
             """, db, tx);
         command.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
@@ -127,7 +159,11 @@ public sealed class SqlStreamRelayBudget(string connectionString)
         command.Parameters.Add("@generation", SqlDbType.BigInt).Value = authority.Generation;
         command.Parameters.Add("@observed", SqlDbType.Int).Value = physicalSlots;
         command.Parameters.Add("@afterCutover", SqlDbType.Bit).Value = authority.CutoverBarrierOffset is not null;
-        if ((int?)await command.ExecuteScalarAsync(token) != 1)
-            throw new StreamRelayCapacityException();
+        switch ((int?)await command.ExecuteScalarAsync(token))
+        {
+            case 1: return;
+            case 2: throw new StreamByteCapacityException();
+            default: throw new StreamRelayCapacityException();
+        }
     }
 }

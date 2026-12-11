@@ -49,8 +49,13 @@ internal sealed class Tx02RelayWorker(OutboxPump pump, ILogger<Tx02RelayWorker> 
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                if (await pump.RunOnceAsync(1, stoppingToken) == 0)
-                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                try
+                {
+                    if (await pump.RunOnceAsync(1, stoppingToken) != 0)
+                        continue;
+                }
+                catch (StreamByteCapacityException) { }
+                await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

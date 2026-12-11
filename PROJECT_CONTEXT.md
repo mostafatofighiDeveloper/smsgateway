@@ -48,3 +48,4 @@ Legacy TX14 import reconstruction requires the original fenced journal, a comple
 TX14 budgets account for physical Stream positions, imported markers and consumer tracking. Admission waits for an observed budget on older destinations and preserves the configured replay allowance.
 
 The TX14 development harness now measures logical Osiris file bytes across rollover and tests SQL pause and replay under a real retention setting and a simulated disk quota. Operational byte-based admission control remains open.
+TX14Bytes hosts local byte observations. SQL rejects stale capacity and retains drain/replay headroom. See TX14_STORAGE_PREFLIGHT_REPORT.md.
