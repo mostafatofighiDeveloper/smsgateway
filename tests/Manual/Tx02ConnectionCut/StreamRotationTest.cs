@@ -15,7 +15,7 @@ using SmsGateway.Infrastructure;
 internal static class StreamRotationTest
 {
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
-        int? replayAllowance, bool tx14 = false, bool verifyDestination = false, bool dirtyTail = false)
+        int? replayAllowance, bool tx14 = false, bool verifyDestination = false, bool dirtyTail = false, bool secondTransfer = false)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -374,9 +374,17 @@ internal static class StreamRotationTest
                         Console.WriteLine("TX14_POST_APPLY_RESET_RECONCILED_WITHOUT_REGRANT_AND_ADMISSION_RESUMED");
                         var firstPublication = await Tx14FirstPublicationTest.RunAsync(connection, db, system, endpoint, next, nextIncarnation,
                             newOwner.OriginalConfig, initialPosition.Offset + 1, PublishFixtureAsync, timeout);
-                        await CheckContinuationAsync(firstPublication);
+                        var continuation = await CheckContinuationAsync(firstPublication);
+                        if (secondTransfer)
+                        {
+                            await RunHostToCompletionAsync(continuation.Later.Offset, nextIncarnation, continueAfterCutover: true);
+                            await Tx14SecondTransferTest.RunAsync(connection, db, system, config, endpoint, timeout, customer,
+                                next, newOwner, continuation.Later.Offset, fresh.SubmissionId.Value,
+                                [(oldEvent, initialPosition.Offset), firstPublication, continuation.Second, continuation.Later]);
+                        }
 
-                        async Task CheckContinuationAsync((Guid EventId, long Offset) first)
+                        async Task<((Guid Id, long Offset) Second, (Guid Id, long Offset) Later)> CheckContinuationAsync(
+                            (Guid EventId, long Offset) first)
                         {
                             var scope = new StorageContinuationScope(next, nextIncarnation, 1, first.Offset);
                             try
@@ -445,6 +453,7 @@ internal static class StreamRotationTest
 
                             Console.WriteLine(FormattableString.Invariant(
                                 $"TX14_CONTINUATION_RECOVERED_ONCE first_offset={first.Offset} new_ceiling={secondEvent.Offset} later_pending={laterEvent.Offset}"));
+                            return (secondEvent, laterEvent);
 
                             async Task<(Guid Id, long Offset)> PublishNextAsync(string key)
                             {
@@ -629,7 +638,7 @@ internal static class StreamRotationTest
         throw new InvalidOperationException("TX14 preflight did not reject the unsafe state.");
     }
 
-    private static async Task ProvisionSqlAsync(SqlConnection db, BrokerFenceFixture fixture,
+    internal static async Task ProvisionSqlAsync(SqlConnection db, BrokerFenceFixture fixture,
         SqlStreamPublisherAuthorityStore authorities, string producer, Guid incarnation, int capacity, int replayAllowance = 1)
     {
         await using var command = new SqlCommand("INSERT integration.StreamProducers VALUES (@producer, @producer, 1);", db);

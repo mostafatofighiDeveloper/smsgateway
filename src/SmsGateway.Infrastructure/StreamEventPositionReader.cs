@@ -33,10 +33,10 @@ public sealed class StreamEventPositionReader(StreamSystem system)
         => await ScanAsync(stream, expectedIncarnation, null, null, null, token);
 
     internal async Task VerifyPublicationPrefixAsync(string stream, Guid incarnation,
-        IReadOnlyDictionary<long, byte[]> publications, CancellationToken token)
+        IReadOnlyDictionary<long, byte[]> publications, CancellationToken token, long? cutoverBarrierOffset = null)
     {
         var last = publications.Keys.Max();
-        await ScanAsync(stream, incarnation, null, last + 1, null, token, publications);
+        await ScanAsync(stream, incarnation, null, last + 1, null, token, publications, cutoverBarrierOffset);
     }
 
     internal async Task VerifyLastUserOffsetAsync(string stream, long expectedOffset, CancellationToken token)
@@ -76,6 +76,7 @@ public sealed class StreamEventPositionReader(StreamSystem system)
         var result = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         ulong next = 0;
         long? match = null;
+        var required = new Queue<long>((prefix?.Keys ?? Enumerable.Empty<long>()).Order());
         cancellationToken.ThrowIfCancellationRequested();
         var consumer = await system.CreateRawConsumer(new RawConsumerConfig(stream)
         {
@@ -107,16 +108,21 @@ public sealed class StreamEventPositionReader(StreamSystem system)
                     }
                     if (prefix is not null)
                     {
+                        if (offset > (ulong?)lastOffset || (required.TryPeek(out var expectedPosition)
+                            && (ulong)expectedPosition < offset))
+                            throw new InvalidDataException("A confirmed publication is missing from the journal prefix.");
                         if (prefix.TryGetValue((long)offset, out var expected))
                         {
                             if (!bytes.ToArray().AsSpan().SequenceEqual(expected))
                                 throw new InvalidDataException("Stream payload differs from the confirmed SQL publication.");
+                            required.Dequeue();
                         }
                         else
                         {
                             using var entry = JsonDocument.Parse(bytes);
                             if (!entry.RootElement.TryGetProperty("tx02LookupBarrier", out var markerId)
-                                || markerId.ValueKind != JsonValueKind.String || !markerId.TryGetGuid(out _))
+                                || markerId.ValueKind != JsonValueKind.String || !markerId.TryGetGuid(out var markerGuid)
+                                || !bytes.ToArray().AsSpan().SequenceEqual(EncodeLookupBarrier(markerGuid)))
                                 throw new InvalidDataException("Unexpected event or missing barrier in the verified stream prefix.");
                         }
                         if (offset == (ulong?)lastOffset) result.TrySetResult((long)offset);

@@ -40,3 +40,5 @@ The TX14 cutover now records a pending grant in SQL. The recovery operation veri
 The first destination Outbox replay now resolves its original RabbitMQ offset across tracking positions beyond the committed TX14 barrier. Continuous consumer catch-up after cutover remains open.
 
 TX14 supports bounded, opt-in post-cutover catch-up to an explicitly configured confirmed ceiling. Development replay recovered broker tracking after a post-commit disconnect without duplicating the durable effect.
+
+TX14 can transfer a prior destination using its persisted import history and confirmed native publications. The destination copy plan preserves event offsets. Legacy cutovers missing import history require verified reconstruction.

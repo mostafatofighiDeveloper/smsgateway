@@ -84,3 +84,16 @@ Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد 
 - حالت‌های دستی `--tx14-dirty-tail`، `--shared-stream-offset` و `--sql-stream-rotation` موفق بودند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر هشدار و خطا موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` هر شش گراف وابستگی را گذراندند.
 
 آزمون از سقف صریح و پنجرهٔ فعلی زیر ۱۰٬۰۰۰ offset استفاده کرد. آزمون انتقال دوم پس از ادامهٔ مصرف، ظرفیت فیزیکی tracking و خرابی روی میزبان‌های مستقل باقی‌اند.
+
+## انتقال دوم از مقصد قبلی
+
+مایگریشن `20261211223000_StorageTransferPublications` هویت و offset هر رویداد واردشده را همراه با ثبت cutover نگه می‌دارد. کلید موقعیت و قید یکتای شناسه، هر رویداد را به یک موقعیت در همان incarnation محدود می‌کنند. در انتقال بعدی، این مدرک با انتشارهای بومی مقصد قبلی ترکیب می‌شود. شمارهٔ ناشر فقط با انتشارهای بومی مقایسه می‌شود. SQL و RabbitMQ باید تا آخرین انتشار بومی materialize شده باشند و محتوای تاریخچه و انتهای Stream نیز باید منطبق باشند.
+
+`PrepareDestinationHistoryAsync` یک برنامهٔ کپی به ترتیب offset می‌دهد. اپراتور آن را از offset صفر در Stream تازه و پیش از ثبت watermark وارد می‌کند. در موقعیت‌های داخلی tracking، نشانگرهای خنثی جای می‌گیرند تا offset واقعی رویدادها حفظ شود. پیش‌بررسی مقصد، دادهٔ واردشده را دوباره با مبدأ و مدارک SQL تطبیق می‌دهد.
+
+- `dotnet ef database update --project src/SmsGateway.Infrastructure --configuration Release --no-build` مایگریشن را روی SQL توسعه اعمال کرد. اجرای دوم تغییری اعمال نکرد.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-second-transfer` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای موفق شد. تاریخچه شامل یک رویداد واردشده و سه انتشار بومی در offsetهای ۱، ۵، ۹ و ۱۱ بود. جایگزینی رویداد واردشده با یک رویداد بومی رد شد و پذیرش بسته ماند.
+- پس از کپی و تطبیق، پاسخ TCP درخواست مدیریتی مجوز مقصد دوم پس از اعمال آن قطع شد. درخواست تازه همچنان رد شد. بازیابی مجوز موجود را بدون PUT تکراری تأیید کرد و پذیرش را باز کرد. فهرست ثبت‌شدهٔ مقصد دوم چهار رویداد یکتا با همان offsetها داشت و زمان ثبت هر چهار اثر SQL ثابت ماند.
+- حالت‌های دستی `--tx14-dirty-tail`، `--shared-stream-offset` و `--sql-stream-rotation` موفق بودند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` گراف هر شش پروژه را گذراندند.
+
+انتقال‌های انجام‌شده پیش از این مایگریشن، فهرست واردات قابل استناد ندارند. انتقال دوبارهٔ چنین incarnationهایی تا بازسازی و تطبیق تاریخچه رد می‌شود. آزمون از Stream تازه، پنجرهٔ زیر ۱۰٬۰۰۰ offset و تک‌گرهٔ توسعه استفاده کرد.

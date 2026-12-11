@@ -1,4 +1,5 @@
 using System.Data;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using RabbitMQ.Stream.Client;
 
@@ -46,15 +47,17 @@ public sealed class StreamRouteRotation(string connectionString)
         }
         finally { await broker.Close(); }
 
-        await SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, null, null, token);
+        await SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, null, null, null, token);
     }
 
     internal Task SwitchVerifiedAsync(long customerId, string expectedProducer, string destinationProducer,
-        ActiveStreamPublisher destination, StorageTransferEvidence evidence, string destinationNode, CancellationToken token) =>
-        SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, evidence, destinationNode, token);
+        ActiveStreamPublisher destination, StorageTransferEvidence evidence, string destinationNode,
+        IReadOnlyDictionary<long, Guid> history, CancellationToken token) =>
+        SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, evidence, destinationNode, history, token);
 
     private async Task SwitchCoreAsync(long customerId, string expectedProducer, string destinationProducer,
-        ActiveStreamPublisher destination, StorageTransferEvidence? evidence, string? destinationNode, CancellationToken token)
+        ActiveStreamPublisher destination, StorageTransferEvidence? evidence, string? destinationNode,
+        IReadOnlyDictionary<long, Guid>? history, CancellationToken token)
     {
         await using var db = new SqlConnection(connectionString);
         await db.OpenAsync(token);
@@ -115,9 +118,14 @@ public sealed class StreamRouteRotation(string connectionString)
                     WHERE ProducerName = a.ProducerName AND CompletedAt IS NULL)
             ) THROW 51062, 'Destination authority or capacity could not be verified', 1;
             IF @sourceIncarnation IS NOT NULL
+            BEGIN
                 INSERT integration.StorageCutoverPublisherGrants
                     (DestinationIncarnation, CustomerId, DestinationGeneration, ConfirmedOffset, BrokerNode)
                 VALUES (@incarnation, @customer, @generation, @watermark, @node);
+                INSERT integration.StorageTransferPublications (DestinationIncarnation, StreamOffset, EventId)
+                SELECT @incarnation, item.StreamOffset, item.EventId
+                FROM OPENJSON(@history) WITH (StreamOffset bigint, EventId uniqueidentifier) item;
+            END;
             UPDATE integration.AdmissionPublisherRoutes SET ProducerName = @destination,
                 PausedAtUtc = CASE WHEN @sourceIncarnation IS NOT NULL THEN @pausedAt END
                 WHERE CustomerId = @customer;
@@ -135,6 +143,8 @@ public sealed class StreamRouteRotation(string connectionString)
         command.Parameters.Add("@sourceGeneration", SqlDbType.BigInt).Value = (object?)evidence?.Generation ?? DBNull.Value;
         command.Parameters.Add("@watermark", SqlDbType.BigInt).Value = (object?)evidence?.Offset ?? DBNull.Value;
         command.Parameters.Add("@node", SqlDbType.NVarChar, 255).Value = (object?)destinationNode ?? DBNull.Value;
+        command.Parameters.Add("@history", SqlDbType.NVarChar, -1).Value = history is null ? DBNull.Value
+            : JsonSerializer.Serialize(history.Select(entry => new { StreamOffset = entry.Key, EventId = entry.Value }));
         await command.ExecuteNonQueryAsync(token);
     }
 

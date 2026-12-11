@@ -192,6 +192,8 @@ The first destination Outbox after TX14 cutover recovered at offset 5 after a TC
 
 TX14 now has opt-in post-cutover materialization up to a scoped SQL-confirmed destination offset. Development SQL committed an effect at offset 5 while RabbitMQ remained at offset 1 after disconnect. Hosted replay preserved the effect, advanced tracking and later stopped at the confirmed offset 9 with offset 11 still pending for materialization.
 
+TX14 now persists imported event IDs and positions during cutover. A second transfer on development preserved one inherited event and three native events at their original offsets. Divergent history and a lost RabbitMQ management response left admission paused until recovery. Older cutovers without recorded import history require verified reconstruction.
+
 Three provider simulators were published to D:. All three IIS sites passed local HTTP-to-RabbitMQ-to-SQL checks after their app pools received read access to the published files. See [the simulator report](PROVIDER_SIMULATOR_REPORT.md).
 
 The local HTTP submitter now exercised TX05/TX06 against all three IIS profiles. The same DLR transitioned from PendingCorrelation to Linked after TX06, with one durable effect after replay. See [the end-to-end report](IIS_DISPATCH_E2E_REPORT.md).
