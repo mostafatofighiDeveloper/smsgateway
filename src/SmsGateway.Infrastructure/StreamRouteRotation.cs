@@ -47,17 +47,17 @@ public sealed class StreamRouteRotation(string connectionString)
         }
         finally { await broker.Close(); }
 
-        await SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, null, null, null, token);
+        await SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, null, null, null, null, token);
     }
 
     internal Task SwitchVerifiedAsync(long customerId, string expectedProducer, string destinationProducer,
         ActiveStreamPublisher destination, StorageTransferEvidence evidence, string destinationNode,
-        IReadOnlyDictionary<long, Guid> history, CancellationToken token) =>
-        SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, evidence, destinationNode, history, token);
+        IReadOnlyDictionary<long, Guid> history, int physicalSlots, CancellationToken token) =>
+        SwitchCoreAsync(customerId, expectedProducer, destinationProducer, destination, evidence, destinationNode, history, physicalSlots, token);
 
     private async Task SwitchCoreAsync(long customerId, string expectedProducer, string destinationProducer,
         ActiveStreamPublisher destination, StorageTransferEvidence? evidence, string? destinationNode,
-        IReadOnlyDictionary<long, Guid>? history, CancellationToken token)
+        IReadOnlyDictionary<long, Guid>? history, int? physicalSlots, CancellationToken token)
     {
         await using var db = new SqlConnection(connectionString);
         await db.OpenAsync(token);
@@ -97,10 +97,13 @@ public sealed class StreamRouteRotation(string connectionString)
                 ) OR NOT EXISTS (
                     SELECT 1 FROM integration.StorageConsumerCheckpoints WITH (HOLDLOCK)
                     WHERE Incarnation = @incarnation AND CommittedOffset = @watermark AND EffectsCommitted = 1
-                ) OR NOT EXISTS (
-                    SELECT 1 FROM integration.StreamRelayBudgets WITH (HOLDLOCK)
-                    WHERE Incarnation = @incarnation AND Reserved >= @watermark + 2
                 ) THROW 51064, 'TX14 destination checkpoint, capacity or source fencing state is invalid', 1;
+                UPDATE integration.StreamRelayBudgets
+                SET Reserved = GREATEST(Reserved, @physicalSlots), PhysicalBudgetReady = 1
+                WHERE Incarnation = @incarnation AND @physicalSlots >= @watermark + 2
+                    AND GREATEST(Reserved, @physicalSlots) <= Capacity - 4 * (1 + ReplayAllowance);
+                IF @@ROWCOUNT <> 1
+                    THROW 51064, 'TX14 cannot preserve one publication and the configured replay headroom', 1;
             END;
             IF EXISTS (
                 SELECT 1 FROM messaging.Submissions s WITH (HOLDLOCK)
@@ -143,6 +146,7 @@ public sealed class StreamRouteRotation(string connectionString)
         command.Parameters.Add("@sourceGeneration", SqlDbType.BigInt).Value = (object?)evidence?.Generation ?? DBNull.Value;
         command.Parameters.Add("@watermark", SqlDbType.BigInt).Value = (object?)evidence?.Offset ?? DBNull.Value;
         command.Parameters.Add("@node", SqlDbType.NVarChar, 255).Value = (object?)destinationNode ?? DBNull.Value;
+        command.Parameters.Add("@physicalSlots", SqlDbType.Int).Value = (object?)physicalSlots ?? DBNull.Value;
         command.Parameters.Add("@history", SqlDbType.NVarChar, -1).Value = history is null ? DBNull.Value
             : JsonSerializer.Serialize(history.Select(entry => new { StreamOffset = entry.Key, EventId = entry.Value }));
         await command.ExecuteNonQueryAsync(token);

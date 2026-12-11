@@ -44,3 +44,5 @@ TX14 supports bounded, opt-in post-cutover catch-up to an explicitly configured 
 TX14 can transfer a prior destination using its persisted import history and confirmed native publications. The destination copy plan preserves event offsets. Legacy cutovers missing import history require verified reconstruction.
 
 Legacy TX14 import reconstruction requires the original fenced journal, a completed SQL cutover and the matching destination prefix. The operation records provenance with the manifest and leaves admission and consumer tracking unchanged.
+
+TX14 budgets account for physical Stream positions, imported markers and consumer tracking. Admission waits for an observed budget on older destinations and preserves the configured replay allowance.

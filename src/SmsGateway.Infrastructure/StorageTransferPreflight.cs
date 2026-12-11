@@ -176,8 +176,9 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
             if (await handoff.VerifyDestinationWriteFenceAsync(authority, token) != destinationNode)
                 throw new InvalidOperationException("The destination node changed during TX14 preflight.");
             await reader.VerifyLastUserOffsetAsync(authority.Stream, expectedWatermark + 1, token);
+            var physicalSlots = await reader.ReadPhysicalSlotsAsync(authority.Stream, token);
             await new StreamRouteRotation(connectionString).SwitchVerifiedAsync(customerId, source, destination,
-                authority, result.Evidence, destinationNode, result.EventIds, token);
+                authority, result.Evidence, destinationNode, result.EventIds, physicalSlots, token);
         }
         finally { await broker.Close(); }
         await CompleteDestinationGrantAsync(customerId, destination, destinationBroker, token);

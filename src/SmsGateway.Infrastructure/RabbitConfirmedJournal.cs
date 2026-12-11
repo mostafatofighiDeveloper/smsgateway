@@ -22,7 +22,9 @@ public sealed class RabbitConfirmedJournal(string producerName, StreamSystemConf
         {
             var reader = new StreamEventPositionReader(system);
             await reader.VerifyIncarnationAsync(authority.Stream, authority.Incarnation, cancellationToken);
-            await budget.ReserveAttemptAsync(producerName, authority, publication.EventId, cancellationToken);
+            int? physicalSlots = authority.CutoverBarrierOffset is null ? null
+                : await reader.ReadPhysicalSlotsAsync(authority.Stream, cancellationToken);
+            await budget.ReserveAttemptAsync(producerName, authority, publication.EventId, physicalSlots, cancellationToken);
             var id = await publishingIds.GetOrAllocateAsync(publication.EventId, producerName,
                 authority.Stream, cancellationToken);
             await SendConfirmedAsync(system, authority.Stream, producerName, (ulong)id,

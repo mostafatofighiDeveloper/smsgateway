@@ -93,7 +93,8 @@ public sealed class StorageJournalMaterializer(string connectionString)
         var broker = await StreamSystem.Create(config);
         try
         {
-            await new StreamEventPositionReader(broker).VerifyIncarnationAsync(authority.Stream, authority.Incarnation, token);
+            var reader = new StreamEventPositionReader(broker);
+            await reader.VerifyIncarnationAsync(authority.Stream, authority.Incarnation, token);
             var reference = StorageTransferPreflight.ConsumerReference;
             var tracked = await broker.TryQueryOffset(reference, authority.Stream);
             var brokerOffset = tracked is ulong offset ? checked((long)offset) : -1;
@@ -115,7 +116,8 @@ public sealed class StorageJournalMaterializer(string connectionString)
             var effects = await ReadBatchAsync(broker, authority, start, end, confirmedOffsets, continuationSeal, token);
             if (await ReadAuthorityAsync(producer, token) != authority)
                 throw new InvalidOperationException("The SQL journal authority changed during materialization.");
-            await CommitAsync(db, authority.Incarnation, committed, end, effects, token);
+            var physicalSlots = await reader.ReadPhysicalSlotsAsync(authority.Stream, token);
+            await CommitAsync(db, producer, authority, committed, end, effects, physicalSlots, token);
             if (afterCommit is not null)
                 await afterCommit(broker);
             token.ThrowIfCancellationRequested();
@@ -248,10 +250,11 @@ public sealed class StorageJournalMaterializer(string connectionString)
         finally { await consumer.Close(); }
     }
 
-    private static async Task CommitAsync(SqlConnection db, Guid incarnation, long previous, long end,
-        HashSet<Guid> effects, CancellationToken token)
+    private static async Task CommitAsync(SqlConnection db, string producer, ActiveStreamPublisher authority, long previous,
+        long end, HashSet<Guid> effects, int physicalSlots, CancellationToken token)
     {
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, token);
+        await SqlStreamRelayBudget.ReserveTrackingAsync(db, tx, producer, authority, physicalSlots, token);
         await using var write = new SqlCommand("""
             IF COALESCE((SELECT CommittedOffset FROM integration.StorageConsumerCheckpoints WITH (UPDLOCK, HOLDLOCK)
                 WHERE Incarnation = @incarnation AND EffectsCommitted = 1), -1) <> @previous
@@ -272,7 +275,7 @@ public sealed class StorageJournalMaterializer(string connectionString)
                     VALUES (@incarnation, @end, 1);
             END;
             """, db, tx);
-        write.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+        write.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
         write.Parameters.Add("@previous", SqlDbType.BigInt).Value = previous;
         write.Parameters.Add("@end", SqlDbType.BigInt).Value = end;
         write.Parameters.Add("@events", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(effects);

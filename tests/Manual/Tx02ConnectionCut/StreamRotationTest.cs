@@ -16,7 +16,7 @@ internal static class StreamRotationTest
 {
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
         int? replayAllowance, bool tx14 = false, bool verifyDestination = false, bool dirtyTail = false, bool secondTransfer = false,
-        bool legacyHistory = false)
+        bool legacyHistory = false, bool physicalBudget = false)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -295,12 +295,6 @@ internal static class StreamRotationTest
                             throw new InvalidOperationException("Replay did not restore tracking with the original SQL effect.");
                         Console.WriteLine("TX14_RESTARTED_HOST_REPLAYED_ONE_EFFECT_AND_STOPPED_AT_CONFIRMED_OFFSET");
 
-                        await using var capacity = new SqlCommand("""
-                            UPDATE integration.StreamRelayBudgets SET Reserved = @offset + 2 WHERE Incarnation = @incarnation;
-                            """, db);
-                        capacity.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
-                        capacity.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset;
-                        await capacity.ExecuteNonQueryAsync();
                         if (dirtyTail)
                         {
                             // Simulate an out-of-band write by the privileged import operator.
@@ -321,6 +315,21 @@ internal static class StreamRotationTest
                         }
                         catch (InvalidOperationException error) when (error.Message.Contains("No committed TX14 grant", StringComparison.Ordinal)) { }
                         await RequireGrantStateAsync(null, "(?!)");
+                        if (physicalBudget)
+                        {
+                            var observed = await new StreamEventPositionReader(system).ReadPhysicalSlotsAsync(next, default);
+                            var imported = initialPosition.Offset + 2;
+                            if (observed <= imported)
+                                throw new InvalidOperationException("The budget observation omitted trailing tracking positions.");
+                            Console.WriteLine(FormattableString.Invariant(
+                                $"TX14_PHYSICAL_BASELINE imported_slots={imported} observed_slots={observed}"));
+                            await SetAvailableSlotsAsync(7, ready: null);
+                            try { await SwitchAsync(); throw new InvalidOperationException("Cutover took reserved replay headroom."); }
+                            catch (SqlException error) when (error.Number == 51064) { }
+                            await RequirePausedAsync();
+                            await RequireGrantStateAsync(null, "(?!)");
+                            await SetAvailableSlotsAsync(8, ready: null);
+                        }
 
                         using (var before = new GrantConnectionCut(forwardBeforeReset: false))
                         using (var client = newOwner.CreateManagementClient(before))
@@ -378,12 +387,51 @@ internal static class StreamRotationTest
                             await probe.Close();
                         }
                         finally { await publisher.Close(); }
+                        if (physicalBudget)
+                        {
+                            await SetAvailableSlotsAsync(8, ready: false);
+                            await RequirePausedAsync();
+                            await new SqlStreamRelayBudget(connection).ReconcileDestinationAsync(next, newOwner.OriginalConfig, default);
+                        }
                         var fresh = await AdmitAsync("new");
                         if (fresh.SubmissionId is null || fresh.IsReplay)
                             throw new InvalidOperationException("Verified destination did not reopen admission.");
                         Console.WriteLine("TX14_POST_APPLY_RESET_RECONCILED_WITHOUT_REGRANT_AND_ADMISSION_RESUMED");
+                        if (physicalBudget)
+                        {
+                            var rejected = await AdmitAsync("physical-capacity-rejected", allowUnavailable: true);
+                            if (rejected.ErrorCode != "publication_route_unavailable" || rejected.SubmissionId is not null)
+                                throw new InvalidOperationException("A fresh request consumed the reserved replay allowance.");
+                        }
                         var firstPublication = await Tx14FirstPublicationTest.RunAsync(connection, db, system, endpoint, next, nextIncarnation,
-                            newOwner.OriginalConfig, initialPosition.Offset + 1, PublishFixtureAsync, timeout);
+                            newOwner.OriginalConfig, initialPosition.Offset + 1, physicalBudget ? null : PublishFixtureAsync, timeout);
+                        if (physicalBudget)
+                        {
+                            try
+                            {
+                                await materializer.ContinueBatchAsync(new StorageContinuationScope(next, nextIncarnation, 1, firstPublication.Offset),
+                                    newOwner.OriginalConfig, default);
+                                throw new InvalidOperationException("Tracking consumed capacity reserved for recovery.");
+                            }
+                            catch (StreamRelayCapacityException) { }
+                            await RequireCommittedEffectAsync();
+                            if (await system.QueryOffset(StorageTransferPreflight.ConsumerReference, next) != (ulong)initialPosition.Offset
+                                || (await AdmitAsync("physical-after-replay", allowUnavailable: true)).ErrorCode != "publication_route_unavailable")
+                                throw new InvalidOperationException("Exhausted capacity did not keep tracking and admission stopped.");
+                            var physical = await new StreamEventPositionReader(system).ReadPhysicalSlotsAsync(next, default);
+                            await using var verify = new SqlCommand("""
+                                SELECT Capacity, Reserved, PhysicalBudgetReady FROM integration.StreamRelayBudgets
+                                WHERE Incarnation = @incarnation;
+                                """, db);
+                            verify.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                            await using var row = await verify.ExecuteReaderAsync();
+                            if (!await row.ReadAsync() || row.GetInt32(0) != row.GetInt32(1)
+                                || !row.GetBoolean(2) || physical > row.GetInt32(0))
+                                throw new InvalidOperationException("The budget did not stop safely within its physical offset limit.");
+                            Console.WriteLine(FormattableString.Invariant(
+                                $"TX14_PHYSICAL_BUDGET_STOPPED physical_slots={physical} reserved={row.GetInt32(1)} capacity={row.GetInt32(0)} replay_slots=4"));
+                            return;
+                        }
                         var continuation = await CheckContinuationAsync(firstPublication);
                         if (secondTransfer)
                         {
@@ -391,6 +439,19 @@ internal static class StreamRotationTest
                             await Tx14SecondTransferTest.RunAsync(connection, db, system, config, endpoint, timeout, customer,
                                 next, newOwner, continuation.Later.Offset, fresh.SubmissionId.Value,
                                 [(oldEvent, initialPosition.Offset), firstPublication, continuation.Second, continuation.Later]);
+                        }
+
+                        async Task SetAvailableSlotsAsync(int free, bool? ready)
+                        {
+                            await using var shrink = new SqlCommand("""
+                                UPDATE integration.StreamRelayBudgets SET Capacity = Reserved + @free,
+                                    PhysicalBudgetReady = COALESCE(@ready, PhysicalBudgetReady)
+                                WHERE Incarnation = @incarnation;
+                                """, db);
+                            shrink.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                            shrink.Parameters.Add("@free", SqlDbType.Int).Value = free;
+                            shrink.Parameters.Add("@ready", SqlDbType.Bit).Value = (object?)ready ?? DBNull.Value;
+                            await shrink.ExecuteNonQueryAsync();
                         }
 
                         async Task<((Guid Id, long Offset) Second, (Guid Id, long Offset) Later)> CheckContinuationAsync(

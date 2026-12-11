@@ -16,6 +16,13 @@ namespace SmsGateway.Infrastructure.Migrations
                     CONSTRAINT CK_StreamRelayBudgets_ReplayAllowance CHECK (ReplayAllowance BETWEEN 0 AND 4999);
                 """);
 
+            migrationBuilder.Sql(AdmitDefinition);
+        }
+
+        internal static string AdmitDefinition => BuildAdmitDefinition();
+
+        private static string BuildAdmitDefinition()
+        {
             var previous = PauseAdmissionForStreamRotation.AdmitDefinition;
             const string budgetJoin = "JOIN integration.StreamRelayBudgets budget WITH (HOLDLOCK)";
             const string routeSelection = "SELECT @producer = route.ProducerName";
@@ -25,7 +32,7 @@ namespace SmsGateway.Infrastructure.Migrations
                 || !previous.Contains(rejection, StringComparison.Ordinal))
                 throw new InvalidOperationException("The previous TX01 route definition is incompatible with the capacity admission guard.");
 
-            migrationBuilder.Sql(previous
+            return previous
                 .Replace(budgetJoin, "JOIN integration.StreamRelayBudgets budget WITH (UPDLOCK, HOLDLOCK)", StringComparison.Ordinal)
                 .Replace(routeSelection, """
                     DECLARE @freeAttempts bigint, @replayAllowance bigint;
@@ -41,7 +48,7 @@ namespace SmsGateway.Infrastructure.Migrations
                     WHERE a.ProducerName = @producer AND o.PublishedAt IS NULL;
                     IF @freeAttempts - @replayAllowance <= @pending
                         THROW 51058, 'Publication capacity is reserved for pending events and replay', 1;
-                    """, StringComparison.Ordinal));
+                    """, StringComparison.Ordinal);
         }
 
         /// <inheritdoc />

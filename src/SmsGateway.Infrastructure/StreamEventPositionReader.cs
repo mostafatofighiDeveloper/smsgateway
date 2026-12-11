@@ -45,6 +45,17 @@ public sealed class StreamEventPositionReader(StreamSystem system)
             throw new InvalidDataException("The destination has user data after the verified closing barrier or its tail changed.");
     }
 
+    internal async Task<int> ReadPhysicalSlotsAsync(string stream, CancellationToken token)
+    {
+        var userTail = await ReadLastUserOffsetAsync(stream, token);
+        token.ThrowIfCancellationRequested();
+        var stats = await system.StreamStats(stream);
+        if (stats.FirstOffset() != 0)
+            throw new InvalidDataException("The Stream no longer retains its original physical offset range.");
+        // A tracking delta or snapshot occupies one slot; user chunks can occupy more.
+        return checked((int)(Math.Max(userTail, stats.CommittedChunkId()) + 1));
+    }
+
     internal async Task VerifyHistoricalSourceAsync(string stream, Guid incarnation,
         IReadOnlyDictionary<long, byte[]> publications, CancellationToken token)
     {
@@ -57,7 +68,7 @@ public sealed class StreamEventPositionReader(StreamSystem system)
             throw new InvalidDataException("The archived source changed during reconstruction.");
     }
 
-    private async Task<ulong> ReadLastUserOffsetAsync(string stream, CancellationToken token)
+    internal async Task<ulong> ReadLastUserOffsetAsync(string stream, CancellationToken token)
     {
         var result = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
         token.ThrowIfCancellationRequested();

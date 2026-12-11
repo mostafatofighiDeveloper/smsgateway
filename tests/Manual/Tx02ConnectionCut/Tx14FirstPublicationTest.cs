@@ -11,7 +11,7 @@ internal static class Tx14FirstPublicationTest
 {
     public static async Task<(Guid EventId, long Offset)> RunAsync(string connection, SqlConnection db, StreamSystem observation, IPEndPoint endpoint,
         string destination, Guid incarnation, StreamSystemConfig owner, long importedBarrierOffset,
-        Func<byte[], Task> appendProbe, TimeSpan timeout)
+        Func<byte[], Task>? appendProbe, TimeSpan timeout)
     {
         var pending = new SqlPendingOutbox(connection, destination);
         var eventId = (await pending.ReadPendingIdsAsync(2, default)).Single();
@@ -42,7 +42,7 @@ internal static class Tx14FirstPublicationTest
 
         if (await store.ReadPendingAsync(eventId, default) is null
             || await observation.QuerySequence(destination, destination) != 1
-            || await ReadBudgetAsync() != startingBudget + 2)
+            || await ReadBudgetAsync() != startingBudget + 4)
             throw new InvalidOperationException("The cut did not leave exactly one broker append and one pending SQL event.");
         var originalOffset = await StreamReplayCheck.ReadOffsetAsync(observation, destination, publication.Envelope, timeout);
         if (originalOffset <= (ulong)importedBarrierOffset + 1)
@@ -52,12 +52,13 @@ internal static class Tx14FirstPublicationTest
         var pump = new OutboxPump(pending, new PublishOutboxEvent(store, restarted));
         if (await pump.RunOnceAsync(1, default) != 1 || await pump.RunOnceAsync(1, default) != 0
             || await observation.QuerySequence(destination, destination) != 1
-            || await ReadBudgetAsync() != startingBudget + 4)
+            || await ReadBudgetAsync() != startingBudget + 8)
             throw new InvalidOperationException("Replay changed the publisher sequence, budget or pending selection.");
 
-        var marker = StreamEventPositionReader.EncodeLookupBarrier(Guid.NewGuid());
-        await appendProbe(marker);
-        var brokerPosition = await RequireSingleEventAsync(Encoding.UTF8.GetString(marker));
+        if (appendProbe is not null)
+            await appendProbe(StreamEventPositionReader.EncodeLookupBarrier(Guid.NewGuid()));
+        var tail = await new StreamEventPositionReader(observation).ReadLastUserOffsetAsync(destination, default);
+        var brokerPosition = await RequireSingleEventAsync(tail);
         await using var verify = new SqlCommand("""
             SELECT c.StreamIncarnation, c.StreamPartition, c.StreamOffset, i.PublishingId
             FROM integration.PublicationConfirmations c
@@ -74,7 +75,7 @@ internal static class Tx14FirstPublicationTest
             || row.GetInt64(3) != 1 || await row.ReadAsync())
             throw new InvalidOperationException("SQL did not confirm the single event at its original broker offset.");
         Console.WriteLine(FormattableString.Invariant(
-            $"TX14_FIRST_OUTBOX_RECOVERED offset={originalOffset} tracking_gap={originalOffset - (ulong)importedBarrierOffset - 1} publishing_id=1 broker_copies=1 sql_confirmations=1 replay_slots=2"));
+            $"TX14_FIRST_OUTBOX_RECOVERED offset={originalOffset} tracking_gap={originalOffset - (ulong)importedBarrierOffset - 1} publishing_id=1 broker_copies=1 sql_confirmations=1 replay_slots=4"));
         return (eventId, (long)originalOffset);
 
         async Task<int> ReadBudgetAsync()
@@ -85,7 +86,7 @@ internal static class Tx14FirstPublicationTest
             return (int)(await query.ExecuteScalarAsync())!;
         }
 
-        async Task<ulong> RequireSingleEventAsync(string endMarker)
+        async Task<ulong> RequireSingleEventAsync(ulong endOffset)
         {
             var matches = new List<ulong>();
             var done = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -97,7 +98,7 @@ internal static class Tx14FirstPublicationTest
                     if (done.Task.IsCompleted)
                         return Task.CompletedTask;
                     var body = Encoding.UTF8.GetString(message.Data.Contents);
-                    if (body == endMarker)
+                    if (context.Offset == endOffset)
                     {
                         if (matches.Count == 1) done.TrySetResult(matches[0]);
                         else done.TrySetException(new InvalidDataException("A duplicate or missing destination event was observed."));

@@ -109,3 +109,17 @@ Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد 
 - حالت‌های دستی `--tx14-second-transfer`، `--tx14-dirty-tail`، `--shared-stream-offset` و `--sql-stream-rotation` موفق بودند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` گراف هر شش پروژه را گذراندند.
 
 بازسازی به Streamهای باقی‌مانده، مدرک SQL cutover و انتشار ثبت‌شدهٔ همان مشتری در مبدأ اصلی نیاز دارد. cutover فاقد این شواهد، مبدأ دارای تاریخچهٔ واردشده و دادهٔ حذف‌شده با سیاست نگهداشت نیازمند رسیدگی جداگانه‌اند.
+
+## بودجهٔ موقعیت فیزیکی مقصد
+
+TX14 پیش از ثبت مسیر مقصد، موقعیت پایان آخرین دستهٔ پیام و شناسهٔ آخرین دستهٔ تأییدشدهٔ RabbitMQ را می‌خواند. بیشینهٔ این دو به‌علاوهٔ یک، کف مصرف موقعیت‌هاست. این کف، داده‌های واردشده، نشانگرهای انتقال و دسته‌های داخلی tracking را پوشش می‌دهد. کف مشاهده‌شده و رزروهای قبلی فقط رو به بالا تطبیق داده می‌شوند. [آمار سازوکار Stream در کلاینت .NET](https://rabbitmq.github.io/rabbitmq-stream-dotnet-client/stable/htmlsingle/index.html) و [ردیف‌های tracking در RabbitMQ](https://www.rabbitmq.com/docs/streams)
+
+هر تلاش انتشار پس از cutover چهار موقعیت رزرو می‌کند. دو موقعیت برای پیام و نشانگر و دو موقعیت برای snapshot احتمالی tracking پیش از این دو نوشتن. هر تلاش ثبت watermark دو موقعیت رزرو می‌کند تا delta و snapshot احتمالی پوشش داده شوند. رزرو مبهم حتی پس از قطع اتصال آزاد نمی‌شود. tracking پس از cutover فقط با حفظ ظرفیت صف معوق و حاشیهٔ بازپخش مجاز است. مسیر عادی TX02 همچنان روش قبلیِ شمارش تلاش را دارد. [ساخت دستهٔ tracking در Osiris](https://github.com/rabbitmq/osiris/blob/main/src/osiris_writer.erl) و [snapshot هنگام تغییر قطعه](https://github.com/rabbitmq/osiris/blob/main/src/osiris_log.erl)
+
+برای مقصدهای فعال قبل از این مایگریشن، TX01 درخواست تازه را تا تطبیق بودجه رد می‌کند. روال انتشار معوق این تطبیق را انجام می‌دهد. برای مقصد بدون کار معوق، `SqlStreamRelayBudget.ReconcileDestinationAsync` کف بودجه را با اعتبارنامهٔ مالک فعلی ثبت می‌کند. در صورت پر بودن بودجه، تطبیق همچنان پذیرش را متوقف نگه می‌دارد.
+
+- `dotnet ef database update --project src/SmsGateway.Infrastructure --configuration Release --no-build` مایگریشن `20261211230000_StoragePhysicalBudget` را اعمال کرد. اجرای دوباره تغییری اعمال نکرد.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-physical-budget` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای اجرا شد. سه موقعیت دادهٔ واردشده با احتساب tracking به پنج موقعیت فیزیکی رسید. cutover با هفت موقعیت آزاد رد شد و با هشت موقعیت آزاد، یک تلاش انتشار و یک بازپخش انجام شدند. درخواست تازهٔ دوم رد شد. پس از قطع تأیید انتشار، همان رویداد یک بار در RabbitMQ و یک بار در SQL ثبت شد. پس از رسیدن رزرو به سقف ۱۷ موقعیت، ثبت tracking و پذیرش جدید متوقف ماندند. مصرف فیزیکی مشاهده‌شده در پایان ۷ موقعیت بود.
+- رگرسیون‌های `--tx14-second-transfer`، `--tx14-legacy-history`، `--sql-admission-routing`، `--sql-stream-rotation` و `--tx14-dirty-tail` موفق بودند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` گراف هر شش پروژه را گذراندند.
+
+این بودجه تعداد موقعیت‌های log را در مدل تک‌گره‌ای و با ناشر و مصرف‌کنندهٔ هماهنگ محدود می‌کند. اندازهٔ بایتی، فضای آزاد دیسک، آزمایش تغییر قطعه با بار طولانی و ظرفیت توپولوژی چندمیزبانه جداگانه سنجیده می‌شوند.

@@ -69,15 +69,6 @@ internal static class Tx14SecondTransferTest
             if (await materializer.MaterializeTransferBatchAsync(scope, target.OriginalConfig, default) != ceiling)
                 throw new InvalidOperationException("The destination did not materialize the complete transfer range.");
 
-            await using (var budget = new SqlCommand("""
-                UPDATE integration.StreamRelayBudgets SET Reserved = @reserved WHERE Incarnation = @incarnation;
-                """, db))
-            {
-                budget.Parameters.Add("@reserved", SqlDbType.Int).Value = checked((int)ceiling + 2);
-                budget.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
-                await budget.ExecuteNonQueryAsync();
-            }
-
             using (var cut = new GrantConnectionCut(forwardBeforeReset: true))
             using (var client = target.CreateManagementClient(cut))
             {
