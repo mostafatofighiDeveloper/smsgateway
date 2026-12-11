@@ -15,7 +15,8 @@ using SmsGateway.Infrastructure;
 internal static class StreamRotationTest
 {
     public static async Task RunAsync(StreamSystemConfig config, IPEndPoint endpoint, TimeSpan timeout,
-        int? replayAllowance, bool tx14 = false, bool verifyDestination = false, bool dirtyTail = false, bool secondTransfer = false)
+        int? replayAllowance, bool tx14 = false, bool verifyDestination = false, bool dirtyTail = false, bool secondTransfer = false,
+        bool legacyHistory = false)
     {
         var connection = Environment.GetEnvironmentVariable("TX02_SQL_CONNECTION")
             ?? throw new InvalidOperationException("TX02_SQL_CONNECTION is required.");
@@ -361,6 +362,15 @@ internal static class StreamRotationTest
                                 throw new InvalidOperationException("Replay attempted to reapply an already confirmed grant.");
                         }
                         await RequireGrantStateAsync(true, scopedPermission);
+                        if (legacyHistory)
+                        {
+                            await new StreamRouteRotation(connection).PauseAsync(customer, next, default);
+                            await RequirePausedAsync();
+                            await VerifyLegacyReconstructionAsync();
+                            await RequirePausedAsync();
+                            return;
+                        }
+
                         var publisher = await StreamSystem.Create(newOwner.OriginalConfig);
                         try
                         {
@@ -494,6 +504,74 @@ internal static class StreamRotationTest
                             if (await check.ExecuteScalarAsync() as bool? != completed
                                 || await newOwner.ReadOriginalWritePermissionAsync() != expectedWrite)
                                 throw new InvalidOperationException("SQL and RabbitMQ do not reflect the expected grant state.");
+                        }
+
+                        async Task VerifyLegacyReconstructionAsync()
+                        {
+                            // Only the fresh synthetic destination is rewritten here, to model a pre-manifest cutover.
+                            await using (var clear = new SqlCommand("""
+                                DELETE integration.StorageTransferPublications WHERE DestinationIncarnation = @incarnation;
+                                """, db))
+                            {
+                                clear.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                                if (await clear.ExecuteNonQueryAsync() != 1)
+                                    throw new InvalidOperationException("The legacy fixture did not start with one imported event.");
+                            }
+                            await system.DeleteStream(next);
+                            await system.CreateStream(new StreamSpec(next));
+                            await WriteMarkerAsync(system, next, nextIncarnation, timeout);
+                            await PublishFixtureAsync(Encoding.UTF8.GetBytes(eventBeforeTransfer.Envelope));
+
+                            Task<int> ReconstructAsync(CancellationToken token = default) =>
+                                new StorageTransferPreflight(connection, oldOwner.BrokerHandoff)
+                                    .ReconstructImportedHistoryAsync(customer, source, 1, oldOwner.ReplacementConfig,
+                                        next, newOwner.OriginalConfig, token);
+
+                            using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
+                            {
+                                try
+                                {
+                                    await ReconstructAsync(deadline.Token);
+                                    throw new InvalidOperationException("A legacy history without its closing barrier was accepted.");
+                                }
+                                catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+                            }
+                            await using (var empty = new SqlCommand("""
+                                SELECT
+                                    (SELECT COUNT(*) FROM integration.StorageTransferPublications WHERE DestinationIncarnation = @incarnation)
+                                  + (SELECT COUNT(*) FROM integration.StorageTransferHistoryRepairs WHERE DestinationIncarnation = @incarnation);
+                                """, db))
+                            {
+                                empty.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                                if ((int)(await empty.ExecuteScalarAsync())! != 0)
+                                    throw new InvalidOperationException("Rejecting an incomplete legacy history wrote durable rows.");
+                            }
+                            await RequirePausedAsync();
+
+                            await PublishFixtureAsync(StreamEventPositionReader.EncodeLookupBarrier(Guid.NewGuid()));
+                            if (await ReconstructAsync() != 1)
+                                throw new InvalidOperationException("The verified legacy history was not reconstructed.");
+                            var recordedAt = await ReadRepairAsync();
+                            if (await ReconstructAsync() != 0 || await ReadRepairAsync() != recordedAt
+                                || await RequireCommittedEffectAsync() != firstEffect)
+                                throw new InvalidOperationException("Reconstruction replay changed a stored effect or the repair audit.");
+                            Console.WriteLine("TX14_LEGACY_INCOMPLETE_REJECTED_COMPLETE_HISTORY_RECONSTRUCTED_ONCE");
+
+                            async Task<DateTime> ReadRepairAsync()
+                            {
+                                await using var find = new SqlCommand("""
+                                    SELECT r.ReconstructedAt FROM integration.StorageTransferHistoryRepairs r
+                                    JOIN integration.StorageTransferPublications h ON h.DestinationIncarnation = r.DestinationIncarnation
+                                    WHERE r.DestinationIncarnation = @incarnation AND r.OriginalSourceIncarnation = @source
+                                        AND h.EventId = @event AND h.StreamOffset = @offset;
+                                    """, db);
+                                find.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = nextIncarnation;
+                                find.Parameters.Add("@source", SqlDbType.UniqueIdentifier).Value = sourceIncarnation;
+                                find.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = oldEvent;
+                                find.Parameters.Add("@offset", SqlDbType.BigInt).Value = initialPosition.Offset;
+                                return await find.ExecuteScalarAsync() is DateTime time
+                                    ? time : throw new InvalidOperationException("The repair was not recorded with its verified origin and offset.");
+                            }
                         }
 
                         static async Task RequireResetAsync(Func<Task> action)

@@ -1,5 +1,6 @@
 using System.Data;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using RabbitMQ.Stream.Client;
 
@@ -11,6 +12,112 @@ public sealed record StorageTransferEvidence(Guid Incarnation, long Generation, 
 public sealed class StorageTransferPreflight(string connectionString, RabbitMqPublisherHandoff handoff)
 {
     public const string ConsumerReference = "sms-gateway-materializer";
+
+    /// <summary>Reconstructs a legacy import only from its retained original journals and committed SQL evidence.</summary>
+    public async Task<int> ReconstructImportedHistoryAsync(long customerId, string originalSource, long previousGeneration,
+        StreamSystemConfig sourceBroker, string destination, StreamSystemConfig destinationBroker, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(customerId);
+        if (originalSource == destination)
+            throw new InvalidOperationException("Reconstruction requires distinct original source and destination Streams.");
+        var locks = new SqlPublishingIdStore(connectionString);
+        var order = new[] { originalSource, destination }.Order(StringComparer.Ordinal).ToArray();
+        await using var first = await locks.AcquireProducerAsync(order[0], token);
+        await using var second = await locks.AcquireProducerAsync(order[1], token);
+        var authority = await new SqlStreamPublisherAuthorityStore(connectionString).ReadActiveStreamAsync(destination, token)
+            ?? throw new InvalidOperationException("The legacy destination has no active Stream authority.");
+        if (authority.CutoverBarrierOffset is not long seal || destinationBroker.VirtualHost != authority.VirtualHost
+            || destinationBroker.UserName != RabbitMqPublisherHandoff.OwnerUser(authority.ScopeId, authority.Generation))
+            throw new InvalidOperationException("The legacy destination has no completed cutover or matching credential.");
+
+        await using var sql = new SqlConnection(connectionString);
+        await sql.OpenAsync(token);
+        await using var read = new SqlCommand("""
+            SELECT g.CommittedAt FROM integration.StorageCutoverPublisherGrants g
+            JOIN integration.AdmissionPublisherRoutes r ON r.CustomerId = g.CustomerId AND r.ProducerName = @destination
+            WHERE g.DestinationIncarnation = @incarnation AND g.CustomerId = @customer
+                AND g.ConfirmedOffset = @watermark AND g.PublishingEnabledAt IS NOT NULL;
+            """, sql);
+        read.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
+        read.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
+        read.Parameters.Add("@destination", SqlDbType.NVarChar, 128).Value = destination;
+        read.Parameters.Add("@watermark", SqlDbType.BigInt).Value = seal - 1;
+        if (await read.ExecuteScalarAsync(token) is not DateTime committedAt)
+            throw new InvalidOperationException("The customer has no matching committed legacy cutover.");
+
+        var verified = await CheckSourceAsync(originalSource, previousGeneration, seal - 1, sourceBroker, token,
+            new HistoricalSource(customerId, committedAt));
+        var broker = await StreamSystem.Create(destinationBroker);
+        try
+        {
+            await new StreamEventPositionReader(broker).VerifyPublicationPrefixAsync(authority.Stream,
+                authority.Incarnation, verified.Publications, token);
+        }
+        finally { await broker.Close(); }
+
+        await using var tx = (SqlTransaction)await sql.BeginTransactionAsync(IsolationLevel.Serializable, token);
+        await using var write = new SqlCommand("""
+            IF NOT EXISTS (
+                SELECT 1 FROM integration.AdmissionPublisherRoutes r WITH (HOLDLOCK)
+                JOIN integration.StreamPublisherAuthorities a WITH (HOLDLOCK) ON a.ProducerName = r.ProducerName
+                JOIN integration.StreamIncarnations s WITH (HOLDLOCK) ON s.ProducerName = r.ProducerName
+                JOIN integration.StorageCutoverPublisherGrants g WITH (UPDLOCK, HOLDLOCK)
+                    ON g.DestinationIncarnation = s.Incarnation AND g.CustomerId = r.CustomerId
+                WHERE r.CustomerId = @customer AND r.ProducerName = @destination AND s.Incarnation = @incarnation
+                    AND a.Generation = @generation AND a.ScopeId = @scope AND g.CommittedAt = @committedAt
+                    AND a.VirtualHost = @vhost AND a.StreamName = @stream
+                    AND g.ConfirmedOffset = @watermark AND g.PublishingEnabledAt IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM integration.StreamPublisherHandoffs WITH (HOLDLOCK)
+                        WHERE ProducerName = r.ProducerName AND CompletedAt IS NULL))
+                THROW 51067, 'The legacy cutover changed during reconstruction', 1;
+
+            IF EXISTS (
+                SELECT 1 FROM integration.StorageTransferHistoryRepairs WITH (UPDLOCK, HOLDLOCK)
+                WHERE DestinationIncarnation = @incarnation AND OriginalSourceIncarnation <> @source)
+                THROW 51067, 'The legacy history was reconstructed from a different source', 1;
+
+            DECLARE @verified TABLE (StreamOffset bigint PRIMARY KEY, EventId uniqueidentifier UNIQUE);
+            INSERT @verified (StreamOffset, EventId)
+                SELECT item.StreamOffset, item.EventId
+                FROM OPENJSON(@history) WITH (StreamOffset bigint, EventId uniqueidentifier) item;
+            IF EXISTS (SELECT 1 FROM integration.StorageTransferPublications WITH (UPDLOCK, HOLDLOCK)
+                WHERE DestinationIncarnation = @incarnation)
+            BEGIN
+                IF EXISTS (SELECT StreamOffset, EventId FROM @verified EXCEPT
+                    SELECT StreamOffset, EventId FROM integration.StorageTransferPublications WHERE DestinationIncarnation = @incarnation)
+                    OR EXISTS (SELECT StreamOffset, EventId FROM integration.StorageTransferPublications
+                        WHERE DestinationIncarnation = @incarnation EXCEPT SELECT StreamOffset, EventId FROM @verified)
+                    THROW 51067, 'The recorded import differs from the verified legacy history', 1;
+                SELECT 0;
+            END
+            ELSE
+            BEGIN
+                IF EXISTS (SELECT 1 FROM integration.StorageTransferHistoryRepairs WHERE DestinationIncarnation = @incarnation)
+                    THROW 51067, 'The previously reconstructed history is missing', 1;
+                INSERT integration.StorageTransferPublications (DestinationIncarnation, StreamOffset, EventId)
+                    SELECT @incarnation, StreamOffset, EventId FROM @verified;
+                DECLARE @inserted int = @@ROWCOUNT;
+                INSERT integration.StorageTransferHistoryRepairs (DestinationIncarnation, OriginalSourceIncarnation)
+                    VALUES (@incarnation, @source);
+                SELECT @inserted;
+            END;
+            """, sql, tx);
+        write.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = authority.Incarnation;
+        write.Parameters.Add("@customer", SqlDbType.BigInt).Value = customerId;
+        write.Parameters.Add("@destination", SqlDbType.NVarChar, 128).Value = destination;
+        write.Parameters.Add("@watermark", SqlDbType.BigInt).Value = seal - 1;
+        write.Parameters.Add("@generation", SqlDbType.BigInt).Value = authority.Generation;
+        write.Parameters.Add("@scope", SqlDbType.UniqueIdentifier).Value = authority.ScopeId;
+        write.Parameters.Add("@vhost", SqlDbType.NVarChar, 128).Value = authority.VirtualHost;
+        write.Parameters.Add("@stream", SqlDbType.NVarChar, 128).Value = authority.Stream;
+        write.Parameters.Add("@committedAt", SqlDbType.DateTime2).Value = committedAt;
+        write.Parameters.Add("@source", SqlDbType.UniqueIdentifier).Value = verified.Authority.Incarnation;
+        write.Parameters.Add("@history", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(
+            verified.EventIds.Select(item => new { StreamOffset = item.Key, EventId = item.Value }));
+        var inserted = (int)(await write.ExecuteScalarAsync(token))!;
+        await tx.CommitAsync(token);
+        return inserted;
+    }
 
     public async Task<StorageTransferEvidence> CheckAsync(string producer, long previousGeneration,
         long expectedWatermark, StreamSystemConfig successor, CancellationToken token)
@@ -158,14 +265,16 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
 
     private async Task<(StorageTransferEvidence Evidence, ActiveStreamPublisher Authority, string Node,
         Dictionary<long, byte[]> Publications, Dictionary<long, Guid> EventIds)> CheckSourceAsync(string producer, long previousGeneration,
-        long expectedWatermark, StreamSystemConfig successor, CancellationToken token)
+        long expectedWatermark, StreamSystemConfig successor, CancellationToken token, HistoricalSource? historical = null)
     {
         var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
         var authority = await authorities.ReadActiveStreamAsync(producer, token)
             ?? throw new InvalidOperationException("No active stream authority for TX14.");
         await using var sql = new SqlConnection(connectionString);
         await sql.OpenAsync(token);
-        var before = await ReadStateAsync(sql, producer, authority, previousGeneration, token);
+        if (historical is not null && authority.CutoverBarrierOffset is not null)
+            throw new InvalidOperationException("A legacy reconstruction requires the original, non-imported source.");
+        var before = await ReadStateAsync(sql, producer, authority, previousGeneration, token, historical);
         if (before.Events[^1].Offset != expectedWatermark)
             throw new InvalidOperationException("The requested watermark differs from the SQL publication watermark.");
         if (authority.CutoverBarrierOffset is not null && before.Checkpoint != expectedWatermark)
@@ -193,18 +302,22 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
                     ?? throw new InvalidOperationException("A confirmed publication cannot be reconstructed.");
                 expected.Add(item.Offset, Encoding.UTF8.GetBytes(publication.Envelope));
             }
-            await reader.VerifyPublicationPrefixAsync(authority.Stream, authority.Incarnation, expected, token,
-                authority.CutoverBarrierOffset);
+            if (historical is null)
+                await reader.VerifyPublicationPrefixAsync(authority.Stream, authority.Incarnation, expected, token,
+                    authority.CutoverBarrierOffset);
+            else
+                await reader.VerifyHistoricalSourceAsync(authority.Stream, authority.Incarnation, expected, token);
             if (authority.CutoverBarrierOffset is not null)
             {
                 if (await broker.QueryOffset(ConsumerReference, authority.Stream) != (ulong)expectedWatermark)
                     throw new InvalidOperationException("The previous destination RabbitMQ consumer watermark does not match the SQL history.");
-                await reader.VerifyLastUserOffsetAsync(authority.Stream, expectedWatermark + 1, token);
             }
+            if (authority.CutoverBarrierOffset is not null)
+                await reader.VerifyLastUserOffsetAsync(authority.Stream, expectedWatermark + 1, token);
         }
         finally { await broker.Close(); }
         await VerifyFenceAsync(authority, previousGeneration, before.Node, token);
-        var after = await ReadStateAsync(sql, producer, authority, previousGeneration, token);
+        var after = await ReadStateAsync(sql, producer, authority, previousGeneration, token, historical);
         if (after.Node != before.Node || after.NativeCount != before.NativeCount || after.Checkpoint != before.Checkpoint
             || !after.Events.SequenceEqual(before.Events)
             || await authorities.ReadActiveStreamAsync(producer, token) != authority)
@@ -220,13 +333,26 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
     }
 
     internal static async Task<(string Node, List<(Guid Id, long Offset)> Events, int NativeCount, long? Checkpoint)> ReadStateAsync(SqlConnection sql,
-        string producer, ActiveStreamPublisher authority, long prior, CancellationToken token)
+        string producer, ActiveStreamPublisher authority, long prior, CancellationToken token, HistoricalSource? historical = null)
     {
         await using var tx = (SqlTransaction)await sql.BeginTransactionAsync(IsolationLevel.Serializable, token);
         await using var command = new SqlCommand("""
-            IF NOT EXISTS (SELECT 1 FROM integration.AdmissionPublisherRoutes WHERE ProducerName = @producer)
+            IF (@historicalCustomer IS NULL AND NOT EXISTS
+                (SELECT 1 FROM integration.AdmissionPublisherRoutes WHERE ProducerName = @producer))
                 OR EXISTS (SELECT 1 FROM integration.AdmissionPublisherRoutes WHERE ProducerName = @producer AND PausedAtUtc IS NULL)
                 THROW 51063, 'Pause every admission route for the source producer', 1;
+            IF @historicalCustomer IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM integration.AdmissionPublisherRoutes
+                        WHERE ProducerName = @producer AND CustomerId = @historicalCustomer)
+                OR NOT EXISTS (
+                    SELECT 1 FROM integration.StreamRelayAssignments a
+                    JOIN integration.PublicationConfirmations c ON c.EventId = a.EventId
+                    JOIN integration.OutboxEvents o ON o.EventId = a.EventId
+                    JOIN messaging.Submissions s ON s.Id = o.SubmissionId
+                    WHERE a.ProducerName = @producer AND s.CustomerId = @historicalCustomer)
+                OR EXISTS (SELECT 1 FROM integration.PublicationConfirmations
+                    WHERE StreamIncarnation = @incarnation AND ConfirmedAt > @cutoverAt))
+                THROW 51067, 'SQL cannot establish this historical source for the completed cutover', 1;
             IF EXISTS (
                 SELECT 1 FROM integration.StreamRelayAssignments a
                 JOIN integration.OutboxEvents o ON o.EventId = a.EventId
@@ -265,6 +391,8 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
         command.Parameters.Add("@prior", SqlDbType.BigInt).Value = prior;
         command.Parameters.Add("@generation", SqlDbType.BigInt).Value = authority.Generation;
         command.Parameters.Add("@scope", SqlDbType.UniqueIdentifier).Value = authority.ScopeId;
+        command.Parameters.Add("@historicalCustomer", SqlDbType.BigInt).Value = (object?)historical?.CustomerId ?? DBNull.Value;
+        command.Parameters.Add("@cutoverAt", SqlDbType.DateTime2).Value = (object?)historical?.CommittedAt ?? DBNull.Value;
         string node;
         var events = new List<(Guid Id, long Offset)>();
         var imported = new List<(Guid Id, long Offset)>();
@@ -301,4 +429,6 @@ public sealed class StorageTransferPreflight(string connectionString, RabbitMqPu
             throw new InvalidOperationException("A publication occurs more than once in the TX14 history.");
         return (node, imported, nativeCount, checkpoint);
     }
+
+    internal sealed record HistoricalSource(long CustomerId, DateTime CommittedAt);
 }

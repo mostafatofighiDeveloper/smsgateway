@@ -97,3 +97,15 @@ Generic Host فقط با `Tx14:Enabled=true` کارگر بازیابی مقصد 
 - حالت‌های دستی `--tx14-dirty-tail`، `--shared-stream-offset` و `--sql-stream-rotation` موفق بودند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` گراف هر شش پروژه را گذراندند.
 
 انتقال‌های انجام‌شده پیش از این مایگریشن، فهرست واردات قابل استناد ندارند. انتقال دوبارهٔ چنین incarnationهایی تا بازسازی و تطبیق تاریخچه رد می‌شود. آزمون از Stream تازه، پنجرهٔ زیر ۱۰٬۰۰۰ offset و تک‌گرهٔ توسعه استفاده کرد.
+
+## بازسازی فهرست cutover قدیمی
+
+`ReconstructImportedHistoryAsync` با شناسهٔ مشتری، مالک مبدأ اصلی، نسل پیش از واگذاری و پیکربندی هر دو Stream اجرا می‌شود. مقصد باید مسیر فعلی مشتری و دارای مدرک cutover تکمیل‌شده باشد. SQL باید انتشارهای مبدأ، پیوند مشتری با آن‌ها و ثبت انتشار پیش از cutover را اثبات کند. برنامه، سلب اختیار مالک قدیمی، توالی انتشار مبدأ، بایت و offset رویدادها و نشانگرهای هر دو Stream را کنترل می‌کند. مبدأ قدیمی می‌تواند بعد از آخرین رویداد نشانگرهای خنثی بازپخش داشته باشد. دادهٔ دیگری در آن قسمت پذیرفته نمی‌شود.
+
+در صورت تطبیق کامل، فهرست و مدرک بازسازی شامل incarnation مبدأ در یک تراکنش SQL ثبت می‌شوند. اگر فهرست موجود دقیقاً برابر باشد، اجرای دوباره صفر تغییر می‌دهد. فهرست ناقص یا متعارض موجود به‌طور خودکار اصلاح نمی‌شود. این عملیات وضعیت پذیرش، مجوز RabbitMQ و checkpointها را تغییر نمی‌دهد.
+
+- `dotnet ef database update --project src/SmsGateway.Infrastructure --configuration Release --no-build` مایگریشن `20261211224500_StorageTransferHistoryRepairs` را روی SQL توسعه اعمال کرد. اجرای دوم تغییری اعمال نکرد.
+- `dotnet run --project tests/Manual/Tx02ConnectionCut -c Release --no-build -- --tx14-legacy-history` روی SQL و RabbitMQ 4.4.1 تک‌گره‌ای اجرا شد. مقصد مصنوعیِ بدون نشانگر پایانی رد شد و هیچ ردیف فهرست یا بازسازی نوشته نشد. با تکمیل تاریخچه، یک ردیف با همان هویت و offset و یک مدرک بازسازی با مبدأ درست ثبت شد. اجرای دوباره صفر تغییر داشت و زمان ثبت بازسازی و اثر SQL پیام ثابت ماند. پذیرش از ابتدا تا انتهای آزمون متوقف ماند.
+- حالت‌های دستی `--tx14-second-transfer`، `--tx14-dirty-tail`، `--shared-stream-offset` و `--sql-stream-rotation` موفق بودند. `dotnet build tests/Manual/Tx02ConnectionCut -c Release` و `dotnet build SmsGateway.slnx -c Release --no-restore` با صفر خطا و هشدار موفق شدند. `dotnet test SmsGateway.slnx -c Release --no-build` هر ۱۵ آزمون و `./scripts/Test-Architecture.ps1` گراف هر شش پروژه را گذراندند.
+
+بازسازی به Streamهای باقی‌مانده، مدرک SQL cutover و انتشار ثبت‌شدهٔ همان مشتری در مبدأ اصلی نیاز دارد. cutover فاقد این شواهد، مبدأ دارای تاریخچهٔ واردشده و دادهٔ حذف‌شده با سیاست نگهداشت نیازمند رسیدگی جداگانه‌اند.

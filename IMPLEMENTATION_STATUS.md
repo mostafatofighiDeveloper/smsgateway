@@ -194,6 +194,8 @@ TX14 now has opt-in post-cutover materialization up to a scoped SQL-confirmed de
 
 TX14 now persists imported event IDs and positions during cutover. A second transfer on development preserved one inherited event and three native events at their original offsets. Divergent history and a lost RabbitMQ management response left admission paused until recovery. Older cutovers without recorded import history require verified reconstruction.
 
+Legacy TX14 import history can now be reconstructed from a retained, fenced original Stream and its completed destination cutover. The development fixture rejected a destination missing its closing barrier, recovered one import and provenance row after verification, and replayed with zero writes.
+
 Three provider simulators were published to D:. All three IIS sites passed local HTTP-to-RabbitMQ-to-SQL checks after their app pools received read access to the published files. See [the simulator report](PROVIDER_SIMULATOR_REPORT.md).
 
 The local HTTP submitter now exercised TX05/TX06 against all three IIS profiles. The same DLR transitioned from PendingCorrelation to Linked after TX06, with one durable effect after replay. See [the end-to-end report](IIS_DISPATCH_E2E_REPORT.md).

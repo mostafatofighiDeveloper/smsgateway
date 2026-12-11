@@ -41,6 +41,24 @@ public sealed class StreamEventPositionReader(StreamSystem system)
 
     internal async Task VerifyLastUserOffsetAsync(string stream, long expectedOffset, CancellationToken token)
     {
+        if (await ReadLastUserOffsetAsync(stream, token) != (ulong)expectedOffset)
+            throw new InvalidDataException("The destination has user data after the verified closing barrier or its tail changed.");
+    }
+
+    internal async Task VerifyHistoricalSourceAsync(string stream, Guid incarnation,
+        IReadOnlyDictionary<long, byte[]> publications, CancellationToken token)
+    {
+        // The original TX14 source could retain lookup barriers from retries after its last publication.
+        var tail = await ReadLastUserOffsetAsync(stream, token);
+        if (tail < (ulong)publications.Keys.Max() + 1 || tail >= 10_000)
+            throw new InvalidDataException("The archived source tail is incomplete or exceeds the TX14 lookup window.");
+        await ScanAsync(stream, incarnation, null, (long)tail, null, token, publications);
+        if (await ReadLastUserOffsetAsync(stream, token) != tail)
+            throw new InvalidDataException("The archived source changed during reconstruction.");
+    }
+
+    private async Task<ulong> ReadLastUserOffsetAsync(string stream, CancellationToken token)
+    {
         var result = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
         token.ThrowIfCancellationRequested();
         var consumer = await system.CreateRawConsumer(new RawConsumerConfig(stream)
@@ -58,11 +76,7 @@ public sealed class StreamEventPositionReader(StreamSystem system)
                 return Task.CompletedTask;
             }
         });
-        try
-        {
-            if (await result.Task.WaitAsync(TimeSpan.FromSeconds(15), token) != (ulong)expectedOffset)
-                throw new InvalidDataException("The destination has user data after the verified closing barrier or its tail changed.");
-        }
+        try { return await result.Task.WaitAsync(TimeSpan.FromSeconds(15), token); }
         finally { await consumer.Close(); }
     }
 
