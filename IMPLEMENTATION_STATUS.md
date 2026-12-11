@@ -149,3 +149,7 @@ Two application-level tests now drive the real OutboxPump and PublishOutboxEvent
 ## TX02 local SQL confirmation connection recovery
 
 TX02_LOCAL_SQL_RECOVERY_REPORT.md records a third simulated test combining SQL confirmation failure, one host failure, a minority network partition and recovery without duplicate logical append. A new development-only manual mode cuts only the confirmation client's SQL connection after a real RabbitMQ append. The hosted relay then replayed the pending event and persisted offset 1 in SQL; conflicting evidence was rejected and both attempt slots remained reserved. The existing operational-relay regression and 12-event TCP-cut rotation load passed. The SQL service itself and the broker node remained up; independent-host and target-load evidence remain open.
+
+## TX02 dedicated SQL confirmation session termination
+
+TX02_SQL_SESSION_KILL_REPORT.md records two successful development runs of a dedicated, non-pooled ConfirmPublication session killed only after DMV verification that it was waiting on this fixture's Outbox row lock. Before recovery: Outbox pending, no confirmation row, reserved budget 3. After the hosted relay replay: one event at stream offset 1, exact SQL evidence, Outbox published, reserved budget 5, and safe capacity stop. The ordinary operational-relay and client-connection-cut regressions passed. Release build had zero warnings and all 15 solution tests passed. This kills the session before commit, not after an ambiguous commit; SQL service and single-node broker remained available.

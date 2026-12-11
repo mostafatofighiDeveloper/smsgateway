@@ -17,7 +17,8 @@ internal enum SqlOwnershipScenario
     Interrupted,
     Reconcile,
     Relay,
-    RelaySqlCut
+    RelaySqlCut,
+    RelaySessionKill
 }
 
 internal static class SqlOwnershipTest
@@ -66,10 +67,11 @@ internal static class SqlOwnershipTest
                     await fence.RegisterAuthorityAsync(control, producerName);
                     await fence.ProvisionAsync();
                 }
-                if (scenario is SqlOwnershipScenario.Relay or SqlOwnershipScenario.RelaySqlCut)
+                if (scenario is SqlOwnershipScenario.Relay or SqlOwnershipScenario.RelaySqlCut
+                    or SqlOwnershipScenario.RelaySessionKill)
                 {
                     await RunRelayAsync(connectionString, control, direct, fence!, eventId, producerName, stream,
-                        streamIncarnation, timeout, scenario == SqlOwnershipScenario.RelaySqlCut);
+                        streamIncarnation, timeout, scenario);
                     return;
                 }
                 var originalOwner = await originalIds.AcquireProducerAsync(producerName, default);
@@ -312,7 +314,7 @@ internal static class SqlOwnershipTest
 
     private static async Task RunRelayAsync(string connectionString, SqlConnection control, StreamSystem direct,
         BrokerFenceFixture fence, Guid eventId, string producer, string stream, Guid incarnation, TimeSpan timeout,
-        bool simulateSqlCut)
+        SqlOwnershipScenario scenario)
     {
         var authorities = new SqlStreamPublisherAuthorityStore(connectionString);
         var store = new SqlPublicationStore(connectionString);
@@ -350,16 +352,25 @@ internal static class SqlOwnershipTest
         var pending = await store.ReadPendingAsync(eventId, default)
             ?? throw new InvalidOperationException("The synthetic event is not available to the relay.");
         JournalPosition first;
-        if (simulateSqlCut)
+        if (scenario is SqlOwnershipScenario.RelaySqlCut or SqlOwnershipScenario.RelaySessionKill)
         {
-            var unavailable = new SqlConnectionStringBuilder(connectionString)
+            IPublicationStore unavailable;
+            if (scenario == SqlOwnershipScenario.RelaySessionKill)
             {
-                DataSource = "127.0.0.1,1",
-                ConnectTimeout = 1,
-                ConnectRetryCount = 0,
-                Pooling = false
-            };
-            var cutStore = new SqlCutPublicationStore(store, new SqlPublicationStore(unavailable.ConnectionString));
+                unavailable = new SessionKillPublicationStore(connectionString, timeout);
+            }
+            else
+            {
+                var unreachable = new SqlConnectionStringBuilder(connectionString)
+                {
+                    DataSource = "127.0.0.1,1",
+                    ConnectTimeout = 1,
+                    ConnectRetryCount = 0,
+                    Pooling = false
+                };
+                unavailable = new SqlPublicationStore(unreachable.ConnectionString);
+            }
+            var cutStore = new SqlCutPublicationStore(store, unavailable);
             var cutPump = new OutboxPump(new SingleEvent(eventId), new PublishOutboxEvent(cutStore, journal));
             try
             {
@@ -377,6 +388,22 @@ internal static class SqlOwnershipTest
         if (first != new JournalPosition(incarnation, stream, 1))
             throw new InvalidOperationException("The relay recovered the wrong journal location.");
         await RequirePendingAsync(control, eventId);
+        await using (var beforeRecovery = new SqlCommand("""
+            SELECT COUNT(*) FROM integration.PublicationConfirmations WHERE EventId = @event;
+            """, control))
+        {
+            beforeRecovery.Parameters.Add("@event", SqlDbType.UniqueIdentifier).Value = eventId;
+            if (await beforeRecovery.ExecuteScalarAsync() is not 0)
+                throw new InvalidOperationException("SQL committed publication evidence before recovery.");
+        }
+        await using (var attemptBudget = new SqlCommand("""
+            SELECT Reserved FROM integration.StreamRelayBudgets WHERE Incarnation = @incarnation;
+            """, control))
+        {
+            attemptBudget.Parameters.Add("@incarnation", SqlDbType.UniqueIdentifier).Value = incarnation;
+            if (await attemptBudget.ExecuteScalarAsync() is not 3)
+                throw new InvalidOperationException("The first broker attempt was not reserved before recovery.");
+        }
         var next = Guid.NewGuid();
         var other = Guid.NewGuid();
         var otherScope = Guid.NewGuid();
@@ -435,6 +462,8 @@ internal static class SqlOwnershipTest
 
             if (await store.ReadPendingAsync(eventId, default) is not null)
                 throw new InvalidOperationException("The hosted relay left the replayed event pending.");
+            if (await new StreamEventPositionReader(direct).ResolveAsync(stream, incarnation, pending, 3, default) != first)
+                throw new InvalidOperationException("The replay changed the unique journal position.");
             await RequirePendingAsync(control, next);
             await RequirePendingAsync(control, other);
             scope.CommandText = """
@@ -449,8 +478,10 @@ internal static class SqlOwnershipTest
             if (await usedBudget.ExecuteScalarAsync() is not 5)
                 throw new InvalidOperationException("The durable journal budget did not account for both attempts.");
             await VerifyPublicationEvidenceAsync(control, connectionString, eventId, first);
-            if (simulateSqlCut)
+            if (scenario == SqlOwnershipScenario.RelaySqlCut)
                 Console.WriteLine("SQL_CONFIRMATION_CONNECTION_CUT_OUTBOX_RECOVERED_NO_DUPLICATE");
+            if (scenario == SqlOwnershipScenario.RelaySessionKill)
+                Console.WriteLine("SQL_CONFIRMATION_SESSION_KILLED_OUTBOX_RECOVERED_NO_DUPLICATE");
             Console.WriteLine("HOSTED_RELAY_SCOPED_REPLAY_COMMITTED_CAPACITY_STOPPED_OTHER_OWNER_UNTOUCHED");
         }
         finally

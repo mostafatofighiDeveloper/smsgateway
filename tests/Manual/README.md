@@ -31,6 +31,8 @@
 
 حالت `--sql-operational-relay-sql-cut` پس از append واقعی RabbitMQ، فقط اتصال تأیید SQL کلاینت آزمایشی را قطع و بازیابی Outbox با پردازشگر میزبانی‌شده را بررسی می‌کند. این حالت سرویس SQL را متوقف نمی‌کند. نتیجه و محدودیت‌ها در [گزارش بازیابی محلی](../../TX02_LOCAL_SQL_RECOVERY_REPORT.md) ثبت شده‌اند.
 
+حالت `--sql-operational-relay-session-kill` نشست اختصاصی و غیرتجمیعی `integration.ConfirmPublication` را پس از مشاهدهٔ انتظار آن روی قفل Outbox آزمایشی با SPID و نام برنامهٔ تأییدشده قطع می‌کند. وضعیت Outbox، مدرک SQL، offset یکتای Stream و بودجهٔ هر دو تلاش بررسی می‌شود. جزئیات در [گزارش قطع نشست](/TX02_SQL_SESSION_KILL_REPORT.md) آمده است.
+
 این آزمون میزبان را با مایگریشن `ScopeAndBudgetStreamRelay` نیز بررسی می‌کند. میزبان در حالت عادی غیرفعال است. برای توسعه، پس از ثبت تخصیص‌ها و بودجهٔ Stream اختصاصی، تنظیمات `Tx02__Enabled`، `Tx02__ProducerName`، `Tx02__Host`، `Tx02__User`، `Tx02__Password` و `Tx02__VirtualHost` را از محیط بدهید. `Tx02__Port` پیش‌فرض ۵۵۵۲ است. حساب باید با نسل فعال ثبت‌شده در SQL تطبیق داشته باشد.
 ## تخصیص اتمیک Outbox در TX01
 
