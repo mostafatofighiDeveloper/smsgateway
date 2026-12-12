@@ -21,8 +21,17 @@ public static class DispatchSchedulingHosting
             if (scopes.Length is < 1 or > 32 || scopes.Select(s=>s.CustomerId).Distinct().Count()!=scopes.Length ||
                 scopes.Any(s=>s.CustomerId<=0 || s.OwnerId==Guid.Empty || s.Epoch<=0))
                 throw new InvalidOperationException("Invalid dispatch scopes.");
-            var router = new SimulatorRouter(section.GetSection("Routes").Get<SimulatorRoute[]>() ?? [],
-                section["Redis"] ?? throw new InvalidOperationException("Routing requires Redis."));
+            var definitions = section.GetSection("Routes").GetChildren().ToArray();
+            var catalog = definitions.Select(d=>d.Get<SimulatorRoute>() ?? throw new InvalidOperationException("Empty route.")).ToArray();
+            var permissions = catalog.Select((r,i)=>(r.Id,Section:definitions[i])).ToDictionary(x=>x.Id,x=>x.Section);
+            bool Allowed(SimulatorRoute route,long customer)
+            {
+                var current = permissions[route.Id];
+                return long.TryParse(current["Id"],out var id) && id==route.Id && current["Name"]==route.Name &&
+                    current.GetSection("Customers").GetChildren().Any(c=>long.TryParse(c.Value,out var value) && value==customer);
+            }
+            var router = new SimulatorRouter(catalog,
+                section["Redis"] ?? throw new InvalidOperationException("Routing requires Redis."), Allowed);
             var sql = configuration.GetConnectionString("SmsGateway") ?? throw new InvalidOperationException("Missing SQL.");
             services.AddSingleton(_=>router);
             services.AddHostedService(sp=>new RoutedWorker(sql, scopes, sp.GetRequiredService<SimulatorRouter>(),

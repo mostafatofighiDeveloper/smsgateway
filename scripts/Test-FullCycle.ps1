@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([switch]$Routing)
+param([switch]$Routing, [switch]$HostedLoad)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $project = Join-Path $repo 'tests/Manual/IisDispatch'
@@ -30,7 +30,8 @@ try {
     $profiles = Get-Content $env:IIS_SIM_PROFILES -Raw | ConvertFrom-Json
     $env:RABBITMQ_DEFAULT_USER = $env:TX02_RABBIT_USER
     $env:RABBITMQ_DEFAULT_PASS = $env:TX02_RABBIT_PASSWORD
-    $rabbit = docker run -d --name "cycle-rabbit-$scope" -p 127.0.0.1:15673:5672 -p 127.0.0.1:15552:5552 -e RABBITMQ_DEFAULT_USER -e RABBITMQ_DEFAULT_PASS rabbitmq:3.13-management-alpine
+    $management = if ($HostedLoad) { @('-p','127.0.0.1:15682:15672') } else { @() }
+    $rabbit = docker run @management -d --name "cycle-rabbit-$scope" -p 127.0.0.1:15673:5672 -p 127.0.0.1:15552:5552 -e RABBITMQ_DEFAULT_USER -e RABBITMQ_DEFAULT_PASS rabbitmq:3.13-management-alpine
     if ($LASTEXITCODE) { throw 'RabbitMQ startup failed.' }
     $containers += $rabbit
     $redis = docker run -d --name "cycle-redis-$scope" -p 127.0.0.1:16380:6379 mcr.microsoft.com/mirror/docker/library/redis:7.2 redis-server --save '' --appendonly no
@@ -55,11 +56,25 @@ try {
         $overlay = Join-Path $path 'appsettings.Production.json'
         $success = if ($index -eq 2) { 0 } else { 100 }
         $json = @{ Simulator = @{ SubmitFailurePercent = 0; DeliverySuccessPercent = $success } } | ConvertTo-Json
+        if ($HostedLoad) {
+            $delay = if ($index -eq 2) { 450 } else { 1150 }
+            $json = @{ Simulator = @{ SubmitFailurePercent=0; DeliverySuccessPercent=$success; MaxPending=1; MinDeliveryDelayMs=$delay; MaxDeliveryDelayMs=$delay } } | ConvertTo-Json
+        }
         New-Item -ItemType File -Path $overlay -Value $json | Out-Null
         $overrides += $overlay
         Restart-Fixture $path
     }
-    if ($Routing) {
+    if ($HostedLoad) {
+        $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($env:TX02_RABBIT_USER):$($env:TX02_RABBIT_PASSWORD)"))
+        $api = @{ Headers=@{Authorization="Basic $auth"}; Method='Put'; ContentType='application/json'; NoProxy=$true; MaximumRedirection=0 }
+        $users = foreach ($i in 1..9) {
+            $name = "tx02-owner-$([guid]::NewGuid().ToString('N'))-1"
+            Invoke-RestMethod @api -Uri "http://127.0.0.1:15682/api/users/$name" -Body (@{password=$env:TX02_RABBIT_PASSWORD;tags=''} | ConvertTo-Json) | Out-Null
+            Invoke-RestMethod @api -Uri "http://127.0.0.1:15682/api/permissions/%2F/$name" -Body '{"configure":".*","write":".*","read":".*"}' | Out-Null
+            $name
+        }
+        dotnet run --project $project -c Release --no-build -- --hosted-load @users
+    } elseif ($Routing) {
         $other = "tx02-owner-$([guid]::NewGuid().ToString('N'))-1"
         docker exec $rabbit sh -c 'rabbitmqctl add_user "$1" "$RABBITMQ_DEFAULT_PASS" && rabbitmqctl set_permissions -p / "$1" ".*" ".*" ".*"' sh $other
         if ($LASTEXITCODE) { throw 'Second test user failed.' }

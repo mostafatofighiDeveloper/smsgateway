@@ -12,9 +12,10 @@ using SmsGateway.Application;
 using SmsGateway.Domain;
 using SmsGateway.Infrastructure;
 
+var hostedLoad = args.Length==10 && args[0]=="--hosted-load";
 var full = args is ["--full"];
 var routing = args is ["--routing", _];
-if (!full && !routing && args.Length != 0) throw new ArgumentException("Expected --full or no arguments.");
+if (!hostedLoad && !full && !routing && args.Length != 0) throw new ArgumentException("Expected --full or no arguments.");
 var connectionString = Required("TX02_SQL_CONNECTION");
 if (!new SqlConnectionStringBuilder(connectionString).InitialCatalog.Equals("SmsGatewayDB", StringComparison.OrdinalIgnoreCase))
     throw new InvalidOperationException("Use the development SmsGatewayDB.");
@@ -26,7 +27,7 @@ if (profiles.Length != 3 || !profiles.Select(p => p.Port).Order().SequenceEqual(
     || profiles.Select(p => p.GatewayPort).Distinct().Count() != 1)
     throw new InvalidOperationException("Expected three IIS profiles on ports 5191–5193 with one callback port.");
 
-using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(hostedLoad ? 5 : 2));
 var token = limit.Token;
 var rabbitPort = int.TryParse(Environment.GetEnvironmentVariable("TX02_RABBIT_PORT"), out var configuredPort) ? configuredPort : 5673;
 var user = Required("TX02_RABBIT_USER");
@@ -64,6 +65,12 @@ try
     await WaitForQueueAsync(broker, queue, token);
     await using var observation = new SqlConnection(connectionString);
     await observation.OpenAsync(token);
+    if (hostedLoad)
+    {
+        await HostedLoad.RunAsync(connectionString, profiles, [user,..args.Skip(1)], password,
+            (db,name,id)=>WaitForReceiptAsync(db,name,id,"Linked",token),token);
+        return;
+    }
     if (routing)
     {
         await RunRoutesAsync();

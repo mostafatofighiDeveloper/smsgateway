@@ -32,7 +32,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         if (!ok) throw new InvalidOperationException(step);
     }
 
-    public async Task<List<long>> AdmitAndPublishAsync()
+    public async Task<List<long>> AdmitAndPublishAsync(bool deferSchedule = false)
     {
         Require(new SqlConnectionStringBuilder(connection).DataSource.Equals(@".\MainServer", StringComparison.OrdinalIgnoreCase),
             "Only local development SQL is supported.");
@@ -76,7 +76,8 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             while (await rows.ReadAsync(token)) parts.Add(rows.GetInt64(0));
         Require(parts.Count == 3, "Missing parts, scope or reservation.");
         Console.WriteLine($"submission={submission} customer={customer} parts={string.Join(',', parts)} reserved=30");
-        await PublishAsync();
+        await PublishAsync(!deferSchedule);
+        if (deferSchedule) return parts;
         var due = DateTime.UtcNow.AddSeconds(2);
         foreach (var id in parts) await scheduler.ScheduleAsync(customer, id, due, due.AddMinutes(2), token);
         Require((await DueAsync()).Count == 0, "Early dispatch.");
@@ -134,7 +135,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         await api.StopAsync(token);
     }
 
-    private async Task PublishAsync()
+    private async Task PublishAsync(bool injectCut)
     {
         var endpoint = new IPEndPoint(IPAddress.Loopback, 15552);
         var config = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password,
@@ -163,6 +164,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         PublishOutboxEvent Publisher(StreamSystemConfig broker) => new(store, new RabbitConfirmedJournal(producer,
             broker, new SqlPublishingIdStore(connection), new SqlStreamPublisherAuthorityStore(connection),
             new SqlStreamRelayBudget(connection)));
+        if (injectCut)
         await using (var proxy = new ConfirmationCutRelay(endpoint))
         {
             try
@@ -176,7 +178,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         Require(await store.ReadPendingAsync(id, token) != null && (await DueAsync()).Count == 0, "Unconfirmed dispatch.");
         var pump = new OutboxPump(pending, Publisher(config));
         Require(await pump.RunOnceAsync(2, token) == 1 && await pump.RunOnceAsync(2, token) == 0, "Relay replay failed.");
-        Console.WriteLine($"event={id} RabbitMQ confirmation cut, recovered and confirmed");
+        Console.WriteLine($"event={id} RabbitMQ confirmed (cut={injectCut})");
     }
 
     private async Task RedisCommandAsync(string action)

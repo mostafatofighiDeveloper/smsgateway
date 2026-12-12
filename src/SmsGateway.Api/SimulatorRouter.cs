@@ -22,12 +22,14 @@ public sealed class SimulatorRouter : IDisposable
 {
     private readonly HttpClient health = new(new HttpClientHandler { UseProxy=false, AllowAutoRedirect=false })
         { Timeout=TimeSpan.FromSeconds(2), MaxResponseContentBufferSize=8192 };
-    private readonly Dictionary<long, (SimulatorRoute Route, SemaphoreSlim Slots)> routes;
+    private readonly Dictionary<long, SimulatorRoute> routes;
     private readonly string redis;
+    private readonly Dictionary<long,SemaphoreSlim> gates;
+    private readonly Func<SimulatorRoute,long,bool> allowed;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(RoutingScope,long), Lazy<RedisReadyQueue>> queues = new();
     private sealed record Stats(string Name, int Remaining);
 
-    public SimulatorRouter(SimulatorRoute[] catalog, string redis)
+    public SimulatorRouter(SimulatorRoute[] catalog, string redis, Func<SimulatorRoute,long,bool>? permission = null)
     {
         if (catalog.Length is < 1 or > 32 || catalog.Select(x=>x.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=catalog.Length
             || catalog.Select(x=>x.Endpoint).Distinct().Count()!=catalog.Length)
@@ -39,7 +41,9 @@ public sealed class SimulatorRouter : IDisposable
                 r.Customers.Any(c=>c<=0)) throw new InvalidOperationException("Invalid simulator limits or permissions.");
             using var validation = new IisSimulatorSubmitter(r.Endpoint,r.Token,r.Id);
         }
-        routes=catalog.ToDictionary(r=>r.Id,r=>(r,new SemaphoreSlim(r.Capacity,r.Capacity)));
+        routes=catalog.ToDictionary(r=>r.Id);
+        gates = catalog.ToDictionary(r=>r.Id,_=>new SemaphoreSlim(1,1));
+        allowed = permission ?? ((route,customer)=>route.Customers.Contains(customer));
         this.redis=redis;
     }
 
@@ -63,27 +67,31 @@ public sealed class SimulatorRouter : IDisposable
         var due=await new SqlPartScheduler(sql).ReadDueAsync(scope.CustomerId,scope.OwnerId,
             scope.Epoch,10,token);
         if (due.Count==0) return false;
-        var available=await Task.WhenAll(routes.Values.Where(x=>x.Route.Customers.Contains(scope.CustomerId))
-            .Select(async x=>(x.Route,x.Slots,Free:Math.Min(x.Slots.CurrentCount,await HeadroomAsync(x.Route,token)))));
+        var available=await Task.WhenAll(routes.Values.Where(x=>allowed(x,scope.CustomerId))
+            .Select(async x=>(Route:x,Free:await HeadroomAsync(x,token))));
         var ranked = RouteSelection.Rank(available.Select(x =>
             new RouteCandidate(x.Route.Id, x.Route.Priority, x.Route.CostMinor, x.Free)));
         foreach (var candidate in ranked)
         {
-            var (route, slots) = routes[candidate.AccountId];
-            if (!slots.Wait(0)) continue;
+            var route = routes[candidate.AccountId];
+            // Serialize admission through HTTP acceptance so stale stats cannot oversubscribe the last slot.
+            var gate = gates[route.Id];
+            if (!gate.Wait(0)) continue;
             try
             {
+                if (await HeadroomAsync(route,token)<=0) continue;
                 var queue=queues.GetOrAdd((scope,route.Id), _=>new Lazy<RedisReadyQueue>(()=>
                     new RedisReadyQueue(redis,scope.CustomerId,scope.OwnerId,scope.Epoch,route.Id,route.Tps))).Value;
                 await queue.RebuildAsync(due,token);
                 if (await queue.TakeAsync(token) is not long part || !due.Contains(part)) continue;
+                if (!allowed(route,scope.CustomerId)) continue;
                 var attempt=new SendAttempt(Guid.NewGuid(),part,route.Id,scope.Epoch);
                 if (!await new SqlSubmitResultStore(sql).ClaimAsync(attempt,1,route.Name,scope.OwnerId,token))
                     return false;
                 await submit(route,attempt);
                 return true;
             }
-            finally { slots.Release(); }
+            finally { gate.Release(); }
         }
         return false;
     }
