@@ -13,7 +13,8 @@ using SmsGateway.Domain;
 using SmsGateway.Infrastructure;
 
 var full = args is ["--full"];
-if (!full && args.Length != 0) throw new ArgumentException("Expected --full or no arguments.");
+var routing = args is ["--routing", _];
+if (!full && !routing && args.Length != 0) throw new ArgumentException("Expected --full or no arguments.");
 var connectionString = Required("TX02_SQL_CONNECTION");
 if (!new SqlConnectionStringBuilder(connectionString).InitialCatalog.Equals("SmsGatewayDB", StringComparison.OrdinalIgnoreCase))
     throw new InvalidOperationException("Use the development SmsGatewayDB.");
@@ -63,6 +64,11 @@ try
     await WaitForQueueAsync(broker, queue, token);
     await using var observation = new SqlConnection(connectionString);
     await observation.OpenAsync(token);
+    if (routing)
+    {
+        await RunRoutesAsync();
+        return;
+    }
     var owner = Guid.NewGuid();
     var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token) : null;
     var parts = cycle == null ? await SeedAsync(observation, owner, token) : await cycle.AdmitAndPublishAsync();
@@ -142,6 +148,67 @@ finally
     await app.StopAsync();
     await using var cleanup = await broker.CreateChannelAsync();
     await cleanup.QueueDeleteAsync(queue);
+}
+
+async Task RunRoutesAsync()
+{
+    await using var a = new SqlConnection(connectionString);
+    await using var b = new SqlConnection(connectionString);
+    await a.OpenAsync(token);
+    await b.OpenAsync(token);
+    var owners = new[] { Guid.NewGuid(), Guid.NewGuid() };
+    var cycles = new[] { new FullCycle(connectionString,a,owners[0],user,password,token),
+        new FullCycle(connectionString,b,owners[1],args[1],password,token,Guid.Parse(args[1].Split('-')[2])) };
+    var parts = await Task.WhenAll(cycles.Select(c=>c.AdmitAndPublishAsync()));
+    var routes = profiles.Select((p,i)=>new SimulatorRoute {
+        Id=i+1, Name=p.Name, Token=p.SubmitToken, Endpoint=new Uri($"http://127.0.0.1:{p.Port}/submit"),
+        Capacity=4,Tps=2,Priority=i==2?0:1,CostMinor=i+1,
+        Customers=i==2 ? cycles.Select(c=>c.Customer).ToArray() : [cycles[i].Customer]
+    }).ToArray();
+    using var router = new SimulatorRouter(routes,"127.0.0.1:16380");
+    using var http = new HttpClient(new HttpClientHandler { UseProxy=false, AllowAutoRedirect=false });
+    async Task<long> CountAsync(Profile p)
+    {
+        using var response = await http.GetAsync($"http://127.0.0.1:{p.Port}/stats",token);
+        if (!response.Headers.Server.Any(s=>s.Product?.Name=="Microsoft-IIS")) throw new Exception("Expected IIS");
+        return await ReceivedAsync(response,token);
+    }
+    var before = await Task.WhenAll(profiles.Select(CountAsync));
+    async Task SendAsync(int i,int round)
+    {
+        var scope = new RoutingScope(cycles[i].Customer,owners[i],1);
+        while (!await router.DispatchAsync(connectionString,scope,async (route,attempt)=>{
+            if (route.Id!=(round==0?3:i+1) || attempt.PartId!=parts[i][round]) throw new Exception("Route isolation failed");
+            using var adapter=new IisSimulatorSubmitter(route.Endpoint,route.Token,route.Id);
+            var processor=new SubmitResultProcessor(new SqlSubmitResultStore(connectionString),adapter);
+            Task<SubmitResult> Submit()=>processor.SubmitAsync(attempt,1,route.Name,owners[i],token);
+            var result=await Submit();
+            if (result.Outcome!=AttemptState.Accepted || (await Submit()).ResultEventId!=result.ResultEventId)
+                throw new Exception("Replay failed");
+            var receipt=await WaitForReceiptAsync(i==0?a:b,route.Name,result.ProviderMessageId!,"Linked",token);
+            await cycles[i].SettleAsync(attempt,result,receipt,route.Id==3);
+            Console.WriteLine($"customer={cycles[i].Customer} part={attempt.PartId} IIS={route.Endpoint.Port}");
+        },token)) await Task.Delay(150,token);
+    }
+    await Task.WhenAll(SendAsync(0,0),SendAsync(1,0));
+    if (await CountAsync(profiles[2])!=before[2]+2) throw new Exception("Incorrect shared count");
+    const string offline=@"D:\SmsGateway\ProviderSimulator\Smsgateway-Simulator-3\app_offline.htm";
+    using (File.Open(offline,FileMode.CreateNew)) { }
+    try
+    {
+        await Task.Delay(2000,token);
+        using var probe=await http.GetAsync("http://127.0.0.1:5193/stats",token);
+        if (probe.IsSuccessStatusCode) throw new Exception("Expected outage");
+        for (int round=1;round<3;round++) await Task.WhenAll(SendAsync(0,round),SendAsync(1,round));
+    }
+    finally { File.Delete(offline); }
+    for (int i=0;i<2;i++)
+    {
+        if (await CountAsync(profiles[i])!=before[i]+2) throw new Exception("Incorrect fallback count");
+        await cycles[i].VerifyAsync();
+    }
+    await CountAsync(profiles[2]);
+    Console.WriteLine("ROUTING_PASS");
 }
 
 static async Task<long> ReceivedAsync(HttpResponseMessage response, CancellationToken token)

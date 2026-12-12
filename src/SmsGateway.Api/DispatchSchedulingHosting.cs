@@ -15,6 +15,20 @@ public static class DispatchSchedulingHosting
     {
         var section = configuration.GetSection("DispatchScheduling");
         if (!section.GetValue<bool>("Enabled")) return services;
+        if (section.GetSection("Routes").Exists())
+        {
+            var scopes = section.GetSection("Scopes").Get<RoutingScope[]>() ?? [];
+            if (scopes.Length is < 1 or > 32 || scopes.Select(s=>s.CustomerId).Distinct().Count()!=scopes.Length ||
+                scopes.Any(s=>s.CustomerId<=0 || s.OwnerId==Guid.Empty || s.Epoch<=0))
+                throw new InvalidOperationException("Invalid dispatch scopes.");
+            var router = new SimulatorRouter(section.GetSection("Routes").Get<SimulatorRoute[]>() ?? [],
+                section["Redis"] ?? throw new InvalidOperationException("Routing requires Redis."));
+            var sql = configuration.GetConnectionString("SmsGateway") ?? throw new InvalidOperationException("Missing SQL.");
+            services.AddSingleton(_=>router);
+            services.AddHostedService(sp=>new RoutedWorker(sql, scopes, sp.GetRequiredService<SimulatorRouter>(),
+                sp.GetRequiredService<ILogger<RoutedWorker>>()));
+            return services;
+        }
         var options = new DispatchSchedulingOptions(
             configuration.GetConnectionString("SmsGateway") ?? throw new InvalidOperationException("Dispatch SQL is required."),
             section.GetValue<long>("CustomerId"), section.GetValue<Guid>("OwnerId"), section.GetValue<long>("Epoch"),
@@ -83,6 +97,36 @@ internal sealed class DispatchSchedulingWorker(DispatchSchedulingOptions options
                 logger.LogWarning("Dispatch scheduler SQL unavailable ({Number}); retrying.", error.Number);
             }
             await Task.Delay(options.PollMilliseconds, stoppingToken);
+        }
+    }
+}
+
+public sealed record RoutingScope(long CustomerId, Guid OwnerId, long Epoch);
+
+internal sealed class RoutedWorker(string sql, RoutingScope[] scopes, SimulatorRouter router,
+    ILogger<RoutedWorker> logger) : BackgroundService
+{
+    protected override Task ExecuteAsync(CancellationToken token) =>
+        Task.WhenAll(scopes.Select(scope => RunAsync(scope, token)));
+
+    private async Task RunAsync(RoutingScope scope, CancellationToken token)
+    {
+        var store = new SqlSubmitResultStore(sql);
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                if (await router.DispatchAsync(sql, scope, async (route, attempt) =>
+                {
+                    using var adapter = new IisSimulatorSubmitter(route.Endpoint, route.Token, route.Id);
+                    await new SubmitResultProcessor(store, adapter).SubmitAsync(attempt, 1, route.Name, scope.OwnerId, token);
+                }, token)) continue;
+            }
+            catch (Exception ex) when (ex is SqlException or StackExchange.Redis.RedisException or TimeoutException)
+            {
+                logger.LogWarning("Dispatch paused for customer {Customer}: {Failure}", scope.CustomerId, ex.GetType().Name);
+            }
+            await Task.Delay(250, token);
         }
     }
 }

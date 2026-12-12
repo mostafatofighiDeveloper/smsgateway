@@ -247,3 +247,9 @@ TX01 text admission: server-owned GSM-7/UCS-2 segmentation and 16-bit concatenat
 - آزمون از اجزای واقعی با هماهنگی کد تست و انتخاب صریح ارائه‌دهنده برای هر بخش استفاده می‌کند. مسیر ارسال فقط شناسهٔ تلاش را به IIS محلی می‌فرستد. این اجرا آزمون ظرفیت، سیاست مسیریابی خودکار یا قطع کل سرور SQL نیست.
 
 ساخت `dotnet build SmsGateway.slnx -c Release -v:q` بدون خطا و هشدار، `dotnet test SmsGateway.slnx -c Release --no-build` با ۲۳ موفقیت و `pwsh -File scripts/Test-Architecture.ps1` با شش گراف موفق پایان یافت. پس از پاک‌سازی هر سه سایت HTTP 200 دادند.
+
+## 2026-12-12 — مسیریابی خودکار محلی
+
+- dotnet build SmsGateway.sln -c Release -v:q با SDK 10.0.103 بدون خطا و هشدار. dotnet test SmsGateway.sln -c Release --no-build -v:q با ۲۴ موفق.
+- ./scripts/Test-FullCycle.ps1 -Routing در اجرای نهایی ROUTING_PASS داد. دو مشتری مستقل با پذیرش هم‌زمان، قطع تأیید و بازیابی RabbitMQ، SQL و Redis از SimulatorRouter مستقیماً استفاده کردند. حلقهٔ HostedService جداگانه تست نشد. IIS روی 5193 دو بخش گرفت، سپس app_offline.htm باعث قطعی شد. مشتری 10017 دو بخش بعدی را روی 5191 و مشتری 10018 دو بخش را روی 5192 فرستاد. پس از رفع قطعی stats پاسخ داد. برای هر پیام سه تلاش، رزرو و برداشت ۳۰، بازگشت ۱۰ و ماندهٔ ۹۸۰ با بازپخش کنترل شد. فقط شناسهٔ تلاش به IIS محلی رفت.
+- در تکرار اولیه خطای 1205 تخصیص شناسهٔ انتشار مشاهده شد. تکرار محدود فقط برای قربانی deadlock پیش از انتشار افزوده شد. اجرای نهایی موفق بود، وقوع دوبارهٔ deadlock در آن احراز نشد. این آزمایش سنجش اشباع یا تضمین ظرفیت چند میزبان نیست.

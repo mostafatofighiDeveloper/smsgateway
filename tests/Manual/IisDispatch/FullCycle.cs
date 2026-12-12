@@ -17,9 +17,10 @@ using SmsGateway.Infrastructure;
 using StackExchange.Redis;
 
 internal sealed class FullCycle(string connection, SqlConnection db, Guid owner, string user,
-    string password, CancellationToken token)
+    string password, CancellationToken token, Guid? publisherScope = null)
 {
-    private readonly Guid scope = Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
+    private readonly Guid scope = publisherScope ?? Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
+    public long Customer => customer;
     private readonly string producer = $"cycle-{owner:N}";
     private readonly SqlPartScheduler scheduler = new(connection);
     private long customer;

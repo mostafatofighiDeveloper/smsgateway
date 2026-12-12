@@ -1,4 +1,5 @@
 #requires -Version 7.4
+param([switch]$Routing)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $project = Join-Path $repo 'tests/Manual/IisDispatch'
@@ -58,7 +59,14 @@ try {
         $overrides += $overlay
         Restart-Fixture $path
     }
-    dotnet run --project $project -c Release --no-build -- --full
+    if ($Routing) {
+        $other = "tx02-owner-$([guid]::NewGuid().ToString('N'))-1"
+        docker exec $rabbit sh -c 'rabbitmqctl add_user "$1" "$RABBITMQ_DEFAULT_PASS" && rabbitmqctl set_permissions -p / "$1" ".*" ".*" ".*"' sh $other
+        if ($LASTEXITCODE) { throw 'Second test user failed.' }
+        dotnet run --project $project -c Release --no-build -- --routing $other
+    } else {
+        dotnet run --project $project -c Release --no-build -- --full
+    }
     if ($LASTEXITCODE) { throw 'Full-cycle test failed.' }
 } finally {
     foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key]) }

@@ -50,7 +50,20 @@ public sealed class SqlPublishingIdStore(string connectionString)
         command.Parameters.Add("@EventId", SqlDbType.UniqueIdentifier).Value = eventId;
         command.Parameters.Add("@ProducerName", SqlDbType.NVarChar, 128).Value = producerName;
         command.Parameters.Add("@StreamName", SqlDbType.NVarChar, 128).Value = streamName;
-        var result = await command.ExecuteScalarAsync(cancellationToken);
+        // Retry only SQL deadlock victims before publishing, with the same event ID.
+        object? result;
+        for (var retry = 0; ; retry++)
+        {
+            try
+            {
+                result = await command.ExecuteScalarAsync(cancellationToken);
+                break;
+            }
+            catch (SqlException ex) when (ex.Number == 1205 && retry < 3 && System.Transactions.Transaction.Current is null)
+            {
+                await Task.Delay(Random.Shared.Next(40, 100) << retry, cancellationToken);
+            }
+        }
         return result is long publishingId && publishingId > 0
             ? publishingId
             : throw new InvalidOperationException("Publishing ID allocation returned no valid result.");
