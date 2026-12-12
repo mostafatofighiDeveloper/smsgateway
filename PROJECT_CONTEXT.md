@@ -50,3 +50,5 @@ TX14 budgets account for physical Stream positions, imported markers and consume
 The TX14 development harness now measures logical Osiris file bytes across rollover and tests SQL pause and replay under a real retention setting and a simulated disk quota. Operational byte-based admission control remains open.
 TX14Bytes hosts local byte observations. SQL rejects stale capacity and retains drain/replay headroom. See TX14_STORAGE_PREFLIGHT_REPORT.md.
 Tx14Bytes now needs management read access and validates effective retention. Incompatible samples invalidate admission capacity until a valid refresh.
+
+در محیط کار، سه شبیه‌ساز محلی IIS با SQL و RabbitMQ برای آزمون TX05 تا TX08 تأیید شدند. [گزارش اجرا](IIS_DISPATCH_E2E_REPORT.md)

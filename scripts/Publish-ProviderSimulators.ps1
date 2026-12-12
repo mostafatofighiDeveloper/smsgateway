@@ -30,11 +30,12 @@ if ($RegisterIis) {
         throw 'Install the ASP.NET Core Hosting Bundle with AspNetCoreModuleV2 and restart IIS.'
     }
     $entries = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    $siteNames = @(Invoke-Iis @('list','site','/text:name'))
+    $poolNames = @(Invoke-Iis @('list','apppool','/text:name'))
     foreach ($entry in $entries) {
         $path = Join-Path $rootPath $entry.Name
         if (-not (Test-Path -LiteralPath (Join-Path $path 'web.config'))) { throw "Missing publish files for $($entry.Name)." }
-        if ((Invoke-Iis @('list','site',"/name:$($entry.Name)",'/text:name')) -or
-            (Invoke-Iis @('list','apppool',"/name:$($entry.Name)",'/text:name')) -or
+        if ($siteNames -contains $entry.Name -or $poolNames -contains $entry.Name -or
             (Get-NetTCPConnection -State Listen -LocalPort $entry.Port -ErrorAction SilentlyContinue)) {
             throw "An IIS site, pool, or listener already uses $($entry.Name) or port $($entry.Port)."
         }

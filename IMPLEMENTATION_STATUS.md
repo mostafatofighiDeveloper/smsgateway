@@ -222,3 +222,7 @@ TX03 hosted IIS follow-up: a separate child process ran the enabled worker again
 Admission continuation: the authenticated API now rejects mixed encodings and UCS-2 payloads with incomplete code units or surrogate values before TX01. Release build clean, 20 unit tests and architecture check passed. The trusted-client multipart format still lacks server-owned segmentation and sender/consent checks; these remain admission work before production readiness.
 
 TX01 text admission: server-owned GSM-7/UCS-2 segmentation and 16-bit concatenation UDH/SQL metadata added. A new HTTPS endpoint uses the same durable TX01 transaction for sender authorization, recipient consent, credit reservation, parts and Outbox; the legacy caller-supplied parts route is disabled by default. Development SQL and HTTPS tests passed missing sender/consent, accepted multipart GSM/UCS-2, idempotent replay, key conflict, consent revocation, unauthenticated request and legacy route closure. See TX01_TEXT_ADMISSION_REPORT.md. Production sender/consent evidence provisioning, operator UDHI/DCS contract and real HTTP/SMPP provider remain open.
+
+## محیط کار ۲۰۲۶-۱۲-۱۲
+
+آزمون IisDispatch برای هر سه شبیه‌ساز IIS با SQL و RabbitMQ موفق بود. بررسی تداخل نام سایت و App Pool در اسکریپت ثبت اصلاح شد. جزئیات در [گزارش IIS](IIS_DISPATCH_E2E_REPORT.md) ثبت شده است.
