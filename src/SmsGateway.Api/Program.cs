@@ -9,6 +9,9 @@ builder.Services.AddHttpClient("test-lab-simulators", client =>
 builder.Services.AddSingleton<TestLabRedisProbe>();
 builder.Services.AddSingleton<TestLabRunManager>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<TestLabRunManager>());
+builder.Services.AddDataProtection();
+builder.Services.AddSingleton<SmppTestLabRunManager>();
+builder.Services.AddHostedService(provider => provider.GetRequiredService<SmppTestLabRunManager>());
 builder.Services.AddTx02Relay(builder.Configuration);
 builder.Services.AddTx14Materializer(builder.Configuration);
 builder.Services.AddTx14ByteMonitor(builder.Configuration);
@@ -20,6 +23,7 @@ app.MapDlrSimulator();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));
 app.MapGet("/api/v1/internal/test-lab/status", TestLabEndpoint.Status);
 app.MapTestLabSimulatorManagement();
+app.MapTestLabSmpp();
 app.MapTestLabMessages();
 app.MapTestLabRuns();
 app.MapGet("/api/v1/submissions/{submissionId:long}", SubmissionReportEndpoint.Handle);

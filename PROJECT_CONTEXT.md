@@ -51,6 +51,12 @@ The TX14 development harness now measures logical Osiris file bytes across rollo
 TX14Bytes hosts local byte observations. SQL rejects stale capacity and retains drain/replay headroom. See TX14_STORAGE_PREFLIGHT_REPORT.md.
 Tx14Bytes now needs management read access and validates effective retention. Incompatible samples invalidate admission capacity until a valid refresh.
 
+## SMPP Test Lab — وضعیت ۲۰۲۶-۱۲-۱۲
+
+Central API/Admin now manage versioned SMPP test channels and a one-time XLSX pilot capped at 10 recipients, plus receive-only DLR polling for an existing pilot run. The verified 10-row run is `d4b8bbbf-9474-4f2f-ba79-404ee1c94f4b`: 10 Stream confirms, 10 accepted SubmitResponses and 10 `DELIVRD` receipts stored in local `SmsGatewayDB`. Channel configuration and protected password are in `operations.SmppTestChannelVersions`; rows, recipients and DLR evidence are in `operations.SmppPilotRuns`, `SmppPilotMessages`, and `SmppPilotReceipts`. No production ledger was changed and no real SMS was sent.
+
+Unfinished: legacy run `2aa2a280-0546-410d-9fd8-6ca5d183ddf9` still has 9,794 accepted messages without DLR. A 60-second receive-only poll returned zero; do not resend. Confirm the Simulator's DLR retention/replay behavior, then resume only DLR reconciliation. See DEVELOPMENT.md and IMPLEMENTATION_STATUS.md for command evidence and limits.
+
 در محیط کار، سه شبیه‌ساز محلی IIS با SQL و RabbitMQ برای آزمون TX05 تا TX08 تأیید شدند. [گزارش اجرا](IIS_DISPATCH_E2E_REPORT.md)
 
 در TX03، با تنظیم هم‌زمان DispatchScheduling:Redis و DispatchScheduling:ProviderTps، صف شناسه‌های آماده به تفکیک مشتری، مالک، epoch و حساب ارائه‌دهنده از SQL بازسازی می‌شود. مجوزهای یک حساب بین مشتریان مشترک‌اند. [راهنمای اجرا](DEVELOPMENT.md)

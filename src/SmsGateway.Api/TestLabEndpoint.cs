@@ -113,6 +113,7 @@ internal static class TestLabEndpoint
         {
             new { id = "central-api", name = "Central API", state = "RESPONDING", evidence = "پاسخ همین درخواست" },
             new { id = "test-run", name = "TestRun ایزوله", state = configuration.GetValue<bool>("TestLab:TestRuns:Enabled") ? runManager.State : "NOT_CONFIGURED", evidence = "وضعیت واقعی فرایند آزمون؛ جزئیات در کنترل TestRun" },
+            new { id = "smpp-test-lab", name = "SMPP Test Lab", state = configuration.GetValue<bool>("TestLab:Smpp:Enabled") ? "DEVELOPMENT_ENABLED" : "NOT_CONFIGURED", evidence = "کانال نسخه‌دار؛ مقصد فقط از allowlist محلی انتخاب می‌شود؛ وضعیت اجرای هر Run از SQL خوانده می‌شود" },
             new { id = "admission", name = "پذیرش پیام", state = "NOT_SAMPLED", evidence = "شواهد هر پذیرش با شناسهٔ آن در بخش ردیابی دیده می‌شود" },
             new { id = "sql", name = "SQL Admission / Outbox", state = sqlState, evidence = "نمونه‌برداری خواندنی SQL" },
             new { id = "rabbit-streams", name = "RabbitMQ Streams", state = "NOT_AVAILABLE", evidence = "offset و نرخ Stream خوانده نمی‌شود" },
@@ -143,6 +144,8 @@ internal static class TestLabEndpoint
             architecture,
             support = new { simulatorManagement = "VERSIONED_HTTP",
                 messageTrace = configuration.GetValue<bool>("TestLab:Messages:Enabled") ? "DEVELOPMENT_ENABLED" : "NOT_CONFIGURED",
+                smppChannelManagement = configuration.GetValue<bool>("TestLab:Smpp:Enabled") ? "VERSIONED_SQL_API_ONLY" : "NOT_CONFIGURED",
+                smppTestTrace = configuration.GetValue<bool>("TestLab:Smpp:Enabled") ? "SQL_AND_QUORUM" : "NOT_CONFIGURED",
                 testRuns = configuration.GetValue<bool>("TestLab:TestRuns:Enabled") ? "BOUNDED_LOCAL" : "NOT_CONFIGURED",
                 rabbitQueueDepths = "NOT_AVAILABLE", redisQueueDepths = "NOT_AVAILABLE", performanceMetrics = "NOT_AVAILABLE" }
         });

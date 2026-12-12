@@ -95,9 +95,51 @@
         <details><summary>جزئیات شناسه‌ها و زمان‌های ثبت</summary><pre id="messageTrace" dir="ltr"></pre></details>
     </section>
     <section>
+        <h2>کانال‌های SMPP آزمایشی</h2>
+        <p>این بخش فقط به IP و Port موجود در allowlist شبیه‌ساز متصل می‌شود. رمز در API محافظت و در پاسخ‌ها ماسک می‌شود. بارگذاری اکسل فقط ۱۰ شمارهٔ اولِ ستون متنی mobile از برگهٔ اول را وارد چرخه می‌کند.</p>
+        <div class="architecture" aria-label="مسیر آزمایش SMPP">
+            <article class="node"><h3>Excel / Admin</h3><p>۱۰ گیرندهٔ اول</p></article><span class="arrow">→</span>
+            <article class="node"><h3>Central API</h3><p>اعتبارسنجی و ثبت SQL</p></article><span class="arrow">→</span>
+            <article class="node"><h3>RabbitMQ Stream</h3><p>تأیید پیش از ارسال</p></article><span class="arrow">→</span>
+            <article class="node"><h3>SMPP Simulator</h3><p>SubmitResponse / DLR</p></article><span class="arrow">→</span>
+            <article class="node"><h3>Quorum + SQL</h3><p>DLR پایدار پیش از ACK</p></article>
+        </div>
+        <button id="smppReload" type="button">خواندن کانال‌ها از Central API</button>
+        <p id="smppResult" role="status"></p>
+        <table><thead><tr><th>نام</th><th>مقصد مجاز</th><th>System ID</th><th>TPS</th><th>نسخه</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody id="smppChannels"></tbody></table>
+        <form id="smppEditor">
+            <label>نام کانال <input name="name" required maxlength="64"></label>
+            <label>IP شبیه‌ساز <input name="host" required placeholder="192.168.6.42"></label>
+            <label>Port <input name="port" type="number" min="1" max="65535" required value="8084"></label>
+            <label>System ID <input name="systemId" required maxlength="64" autocomplete="off"></label>
+            <label>رمز SMPP <input name="password" type="password" maxlength="256" autocomplete="new-password"></label>
+            <label>TPS <input name="tps" type="number" min="1" max="2000" value="2000" required></label>
+            <button id="smppSave" type="submit">ایجاد کانال</button>
+            <button type="reset">پاک کردن فرم</button>
+        </form>
+        <h3>اجرای یک‌بارهٔ نمونهٔ اکسل</h3>
+        <form id="smppRunForm" enctype="multipart/form-data">
+            <label>کانال <select name="channelId" id="smppChannelSelect" required></select></label>
+            <label>نسخهٔ کانال <input name="expectedVersion" id="smppVersion" type="number" min="1" required readonly></label>
+            <label>متن مصنوعی (ASCII) <input name="text" maxlength="120" value="SYNTHETIC TEST" required></label>
+            <label>فایل XLSX (ستون mobile؛ فقط ۱۰ گیرندهٔ اول) <input name="workbook" type="file" accept=".xlsx" required></label>
+            <button type="submit">ارسال دقیقاً ۱۰ پیام آزمایشی</button>
+        </form>
+        <form id="smppDrainForm">
+            <label>شناسهٔ Run قبلی برای دریافت DLR <input name="runId" required pattern="[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}" maxlength="36" autocomplete="off"></label>
+            <button type="submit">فقط دریافت و ثبت DLRهای باقی‌مانده</button>
+        </form>
+        <p>عملیات دریافت DLR هیچ Submit جدیدی نمی‌فرستد؛ رسید ابتدا در صف Quorum اختصاصی تأیید و سپس در SQL ثبت می‌شود.</p>
+        <p id="smppRunState" role="status">اجرایی ثبت نشده است.</p>
+        <div id="smppCounters" class="grid"></div>
+        <svg id="smppChart" viewBox="0 0 640 180" role="img" aria-label="شمارنده‌های واقعی چرخهٔ SMPP" style="width:100%;height:auto"></svg>
+        <button id="smppTraceButton" type="button" disabled>خواندن Trace ثبت‌شده در SQL</button>
+        <table><thead><tr><th>شمارهٔ ردیف</th><th>Submit status</th><th>شناسهٔ ارائه‌دهنده</th><th>DLR</th></tr></thead><tbody id="smppTrace"></tbody></table>
+    </section>
+    <section>
         <h2>قابلیت‌های پشتیبانی‌نشده</h2>
         <div id="support" class="grid"></div>
-        <p>نمودار عملکرد، SMPP و ساخت خودکار میزبان Simulator هنوز در دسترس نیستند.</p>
+        <p>این Test Lab فقط SMPP SubmitResponse و DLR شبیه‌ساز را بررسی می‌کند؛ پذیرش مشتری، اعتبار/دفترکل عملیاتی، MO، تسویهٔ واقعی، HA چندگرهی Quorum و نمودار ظرفیت broker پشتیبانی نمی‌شوند. نمودار این بخش فقط شمارنده‌های واقعی SQL را نشان می‌دهد.</p>
     </section>
 </main>
 <script>
@@ -107,7 +149,7 @@
     const stop = document.getElementById('stopPolling');
     let timer = null, busy = false;
     const labels = {sqlOutboxPending:'Outbox منتشرنشده', dispatchInFlight:'ارسال در حال انجام', dlrPendingCorrelation:'DLR در انتظار تطبیق', attemptsLastMinute:'قصد ارسال در دقیقهٔ اخیر', submitResultsLastMinute:'پاسخ ارسال در دقیقهٔ اخیر', settlementPending:'تسویهٔ در انتظار', eligibleParts:'پارت واجد شرایط'};
-    const supportLabels = {simulatorManagement:'مدیریت شبیه‌ساز',messageTrace:'ردیابی پیام',testRuns:'مدیریت اجرای تست',rabbitQueueDepths:'عمق صف RabbitMQ',redisQueueDepths:'عمق صف Redis',performanceMetrics:'معیارهای عملکرد'};
+    const supportLabels = {simulatorManagement:'مدیریت شبیه‌ساز',messageTrace:'ردیابی پیام',smppChannelManagement:'مدیریت کانال SMPP',smppTestTrace:'Trace آزمایش SMPP',testRuns:'مدیریت اجرای تست',rabbitQueueDepths:'عمق صف RabbitMQ',redisQueueDepths:'عمق صف Redis',performanceMetrics:'معیارهای عملکرد'};
     function box(parent, name, value) { const el=document.createElement('div'); el.className='state'; el.textContent=`${name}: ${value ?? 'UNKNOWN'}`; if(value==='OK')el.classList.add('ok'); else if(value==='UNAVAILABLE'||value==='NOT_CONFIGURED')el.classList.add('bad'); parent.appendChild(el); }
     function draw(data) {
         const architecture=document.getElementById('architecture'); architecture.replaceChildren();
@@ -342,6 +384,201 @@
             await populate();
         });
     });
+
+    const smppEditor = document.getElementById('smppEditor');
+    const smppChannels = document.getElementById('smppChannels');
+    const smppResult = document.getElementById('smppResult');
+    const smppSelect = document.getElementById('smppChannelSelect');
+    const smppVersion = document.getElementById('smppVersion');
+    const smppRunForm = document.getElementById('smppRunForm');
+    const smppDrainForm = document.getElementById('smppDrainForm');
+    const smppRunState = document.getElementById('smppRunState');
+    const smppTrace = document.getElementById('smppTrace');
+    let smppRows = [], smppEditing = null, activeSmppRun = null, smppPollTimer = null, smppBusy = false;
+    function smppBody(payload) {
+        const body = new URLSearchParams(new FormData(form));
+        if (payload) body.set('payload', JSON.stringify(payload));
+        return body;
+    }
+    async function smppPost(path, payload) {
+        const response = await fetch('/Admin/TestLab/smpp/' + path, { method: 'POST', body: smppBody(payload), cache: 'no-store' });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.error ?? data?.detail ?? `پاسخ Central API: ${response.status}`);
+        return data;
+    }
+    function updateSmppSelection() {
+        const prior = smppSelect.value;
+        smppSelect.replaceChildren();
+        const enabled = smppRows.filter(row => row.isEnabled);
+        for (const row of enabled) {
+            const option = document.createElement('option'); option.value = row.channelId;
+            option.textContent = `${row.name} · v${row.version} · ${row.host}:${row.port} · TPS ${row.tps}`;
+            smppSelect.appendChild(option);
+        }
+        if (!enabled.length) {
+            const option = document.createElement('option'); option.value = ''; option.textContent = 'کانال فعال موجود نیست';
+            smppSelect.appendChild(option);
+        } else if (enabled.some(row => row.channelId === prior)) smppSelect.value = prior;
+        updateSmppVersion();
+    }
+    function updateSmppVersion() {
+        const selected = smppRows.find(row => row.channelId === smppSelect.value);
+        smppVersion.value = selected?.version ?? '';
+    }
+    function renderSmppChannels() {
+        smppChannels.replaceChildren();
+        for (const row of smppRows) {
+            const tr = document.createElement('tr');
+            for (const value of [row.name, `${row.host}:${row.port}`, row.systemId, row.tps, `v${row.version}`, row.isEnabled ? 'فعال' : 'غیرفعال']) {
+                const td = document.createElement('td'); td.textContent = String(value); tr.appendChild(td);
+            }
+            const actions = document.createElement('td');
+            function button(label, callback) { const b=document.createElement('button'); b.type='button'; b.textContent=label; b.addEventListener('click',callback); actions.appendChild(b); }
+            button('ویرایش', () => {
+                smppEditing = { mode: 'update', row };
+                for (const key of ['name','host','port','systemId','tps']) smppEditor.elements[key].value = row[key];
+                smppEditor.elements.password.value = '';
+                document.getElementById('smppSave').textContent = 'ثبت نسخهٔ جدید';
+            });
+            button('Clone', () => {
+                smppEditor.reset(); smppEditing = { mode: 'clone', row };
+                smppEditor.elements.name.value = row.name + ' copy';
+                smppEditor.elements.host.value = row.host; smppEditor.elements.port.value = row.port;
+                smppEditor.elements.systemId.value = row.systemId; smppEditor.elements.tps.value = row.tps;
+                smppEditor.elements.password.value = '';
+                document.getElementById('smppSave').textContent = 'ساخت Clone غیرفعال';
+            });
+            if (row.isEnabled) button('غیرفعال‌سازی نسخه‌دار', () => smppAction(async () => {
+                await smppPost(`channels/${row.channelId}/disable`, { expectedVersion: row.version });
+                await loadSmppChannels();
+            }));
+            tr.appendChild(actions); smppChannels.appendChild(tr);
+        }
+        updateSmppSelection();
+    }
+    async function loadSmppChannels() {
+        const rows = await smppPost('channels/list');
+        smppRows = Array.isArray(rows) ? rows : [];
+        renderSmppChannels();
+        smppResult.textContent = `${smppRows.length} کانال از Central API خوانده شد؛ هیچ رمز عبوری برگردانده نمی‌شود.`;
+    }
+    async function smppAction(action) {
+        if (smppBusy || !form.reportValidity()) return;
+        smppBusy = true; smppResult.textContent = '';
+        try { await action(); }
+        catch (error) { smppResult.textContent = error.message; }
+        finally { smppBusy = false; }
+    }
+    document.getElementById('smppReload').addEventListener('click', () => smppAction(loadSmppChannels));
+    smppSelect.addEventListener('change', updateSmppVersion);
+    smppEditor.addEventListener('reset', () => {
+        smppEditing = null;
+        document.getElementById('smppSave').textContent = 'ایجاد کانال';
+    });
+    smppEditor.addEventListener('submit', event => {
+        event.preventDefault();
+        smppAction(async () => {
+            const values = Object.fromEntries(new FormData(smppEditor));
+            const payload = { name: values.name, host: values.host, port: Number(values.port), systemId: values.systemId,
+                password: values.password, tps: Number(values.tps) };
+            if (!smppEditing) await smppPost('channels/create', payload);
+            else if (smppEditing.mode === 'clone') await smppPost(`channels/${smppEditing.row.channelId}/clone`,
+                { expectedVersion: smppEditing.row.version, name: payload.name });
+            else await smppPost(`channels/${smppEditing.row.channelId}/update`,
+                { expectedVersion: smppEditing.row.version, input: payload });
+            smppEditor.reset();
+            await loadSmppChannels();
+        });
+    });
+    function drawSmppChart(data) {
+        const svg = document.getElementById('smppChart'); svg.replaceChildren();
+        const values = [
+            ['SQL rows', data.admitted ?? 0], ['Stream confirmed', data.streamConfirmed ?? 0],
+            ['Submit accepted', data.accepted ?? 0], ['DLR stored', data.receipts ?? 0]
+        ];
+        const max = Math.max(10, data.expected ?? 10), colors = ['#64748b','#2563eb','#059669','#7c3aed'];
+        values.forEach(([label, value], index) => {
+            const x = 25 + index * 155, height = Math.round(115 * Number(value) / max), y = 135 - height;
+            const bar = document.createElementNS('http://www.w3.org/2000/svg','rect');
+            bar.setAttribute('x',x); bar.setAttribute('y',y); bar.setAttribute('width','80'); bar.setAttribute('height',height);
+            bar.setAttribute('rx','4'); bar.setAttribute('fill',colors[index]); svg.appendChild(bar);
+            const caption = document.createElementNS('http://www.w3.org/2000/svg','text');
+            caption.setAttribute('x',x+40); caption.setAttribute('y','158'); caption.setAttribute('text-anchor','middle'); caption.setAttribute('font-size','12'); caption.textContent=label; svg.appendChild(caption);
+            const amount = document.createElementNS('http://www.w3.org/2000/svg','text');
+            amount.setAttribute('x',x+40); amount.setAttribute('y',Math.max(14,y-5)); amount.setAttribute('text-anchor','middle'); amount.setAttribute('font-size','12'); amount.textContent=String(value); svg.appendChild(amount);
+        });
+    }
+    function showSmppStatus(data) {
+        const counters = document.getElementById('smppCounters'); counters.replaceChildren();
+        for (const [label, value] of [['وضعیت',data.process?.state ?? 'در حال اجرا'],['کل',data.expected],['TPS هدف',data.targetTps],
+            ['تأیید Stream',data.streamConfirmed],['Submit پذیرفته',data.accepted],['Submit رد',data.rejected],
+            ['DLR دریافت‌شده',data.dlrReceived],['DLR ثبت SQL',data.receipts],['تحویل موفق',data.delivered],['در انتظار DLR',data.pendingDlr]]) {
+            const item=document.createElement('div'); item.className='state'; item.textContent=`${label}: ${value ?? '—'}`; counters.appendChild(item);
+        }
+        drawSmppChart(data);
+        smppRunState.textContent = `Run ${activeSmppRun} · صف ${data.queueName ?? 'در انتظار ثبت'} · آخرین دریافت ${data.lastDlrPollAtUtc ?? 'در دسترس نیست'}`;
+    }
+    async function pollSmpp(runId) {
+        try {
+            const data = await smppPost(`runs/${runId}/status`);
+            if (data.expected !== undefined) showSmppStatus(data);
+            if (['COMPLETED','FAILED'].includes(data.process?.state)) {
+                clearTimeout(smppPollTimer); smppPollTimer = null;
+                document.getElementById('smppTraceButton').disabled = false;
+                return;
+            }
+        } catch (error) { smppRunState.textContent = `خواندن وضعیت ناموفق: ${error.message}`; }
+        smppPollTimer = setTimeout(() => pollSmpp(runId), 1500);
+    }
+    smppRunForm.addEventListener('submit', event => {
+        event.preventDefault();
+        smppAction(async () => {
+            const selected = smppRows.find(row => row.channelId === smppSelect.value);
+            if (!selected?.isEnabled) throw new Error('یک کانال فعال انتخاب کنید.');
+            const data = new FormData(smppRunForm);
+            data.set('credential', credential.value);
+            data.set('__RequestVerificationToken', form.querySelector('input[name="__RequestVerificationToken"]').value);
+            const response = await fetch(`/Admin/TestLab/smpp/channels/${selected.channelId}/runs`, { method:'POST', body:data, cache:'no-store' });
+            const result = await response.json().catch(() => null);
+            if (!response.ok) throw new Error(result?.error ?? result?.detail ?? `پاسخ API: ${response.status}`);
+            activeSmppRun = result.runId;
+            smppTrace.replaceChildren();
+            document.getElementById('smppTraceButton').disabled = true;
+            smppRunState.textContent = `Run ${activeSmppRun} · در حال اجرا؛ فقط دادهٔ ثبت‌شده نمایش داده می‌شود.`;
+            await pollSmpp(activeSmppRun);
+        });
+    });
+    smppDrainForm.addEventListener('submit', event => {
+        event.preventDefault();
+        smppAction(async () => {
+            const selected = smppRows.find(row => row.channelId === smppSelect.value);
+            if (!selected) throw new Error('یک کانال ثبت‌شده انتخاب کنید.');
+            const runId = smppDrainForm.elements.runId.value.trim();
+            const body = smppBody({ expectedVersion: selected.version });
+            body.set('payload', JSON.stringify({ expectedVersion: selected.version }));
+            const response = await fetch(`/Admin/TestLab/smpp/channels/${selected.channelId}/runs/${runId}/drain`,
+                { method: 'POST', body, cache: 'no-store' });
+            const result = await response.json().catch(() => null);
+            if (!response.ok) throw new Error(result?.error ?? result?.detail ?? `پاسخ API: ${response.status}`);
+            activeSmppRun = result.runId;
+            smppTrace.replaceChildren();
+            document.getElementById('smppTraceButton').disabled = true;
+            smppRunState.textContent = `Run ${activeSmppRun} · فقط دریافت DLR؛ در حال اجرا.`;
+            await pollSmpp(activeSmppRun);
+        });
+    });
+    document.getElementById('smppTraceButton').addEventListener('click', () => smppAction(async () => {
+        if (!activeSmppRun) return;
+        const rows = await smppPost(`runs/${activeSmppRun}/trace`);
+        smppTrace.replaceChildren();
+        for (const row of rows.messages ?? []) {
+            const tr=document.createElement('tr');
+            for (const value of [row.ordinal,row.submitStatus ?? 'در انتظار',row.providerMessageId ?? '—',row.dlrState ?? 'در انتظار']) {
+                const td=document.createElement('td'); td.textContent=String(value); tr.appendChild(td);
+            }
+            smppTrace.appendChild(tr);
+        }
+    }));
 })();
 </script>
 </body>

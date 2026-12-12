@@ -127,4 +127,85 @@ public sealed class TestLabController(IHttpClientFactory clients, IConfiguration
     [ValidateAntiForgeryToken]
     public Task<IActionResult> StopTestRun(Guid id, [FromForm] string credential, CancellationToken token) =>
         Forward("POST", $"/api/v1/internal/test-lab/runs/{id}/stop", credential, null, token);
+
+    [HttpPost("smpp/channels/list")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> ListSmppChannels([FromForm] string credential, CancellationToken token) =>
+        Forward("GET", "/api/v1/internal/test-lab/smpp/channels", credential, null, token);
+
+    [HttpPost("smpp/channels/create")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(8192)]
+    public Task<IActionResult> CreateSmppChannel([FromForm] string credential, [FromForm] string payload, CancellationToken token) =>
+        Forward("POST", "/api/v1/internal/test-lab/smpp/channels", credential, payload, token);
+
+    [HttpPost("smpp/channels/{id:guid}/update")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(8192)]
+    public Task<IActionResult> UpdateSmppChannel(Guid id, [FromForm] string credential, [FromForm] string payload, CancellationToken token) =>
+        Forward("PUT", $"/api/v1/internal/test-lab/smpp/channels/{id}", credential, payload, token);
+
+    [HttpPost("smpp/channels/{id:guid}/clone")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(2048)]
+    public Task<IActionResult> CloneSmppChannel(Guid id, [FromForm] string credential, [FromForm] string payload, CancellationToken token) =>
+        Forward("POST", $"/api/v1/internal/test-lab/smpp/channels/{id}/clone", credential, payload, token);
+
+    [HttpPost("smpp/channels/{id:guid}/disable")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(2048)]
+    public Task<IActionResult> DisableSmppChannel(Guid id, [FromForm] string credential, [FromForm] string payload, CancellationToken token) =>
+        Forward("POST", $"/api/v1/internal/test-lab/smpp/channels/{id}/disable", credential, payload, token);
+
+    [HttpPost("smpp/channels/{id:guid}/runs")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(3 * 1024 * 1024)]
+    public async Task<IActionResult> StartSmppRun(Guid id, [FromForm] string credential,
+        [FromForm] int expectedVersion, [FromForm] string text, [FromForm] IFormFile workbook, CancellationToken token)
+    {
+        if (!IsLocalDevelopment()) return NotFound();
+        if (credential is not { Length: 64 } || !credential.All(Uri.IsHexDigit)) return Unauthorized();
+        if (workbook is null || workbook.Length is <= 0 or > 2 * 1024 * 1024) return BadRequest(new { error = "فایل XLSX تا ۲ مگابایت لازم است." });
+        if (!TryApiAddress(out var address)) return StatusCode(503);
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(address, $"/api/v1/internal/test-lab/smpp/channels/{id}/runs"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(expectedVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)), "expectedVersion");
+        form.Add(new StringContent(text ?? ""), "text");
+        await using var stream = workbook.OpenReadStream();
+        using var file = new StreamContent(stream);
+        file.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        form.Add(file, "workbook", Path.GetFileName(workbook.FileName));
+        request.Content = form;
+        using var client = clients.CreateClient("test-lab");
+        try
+        {
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            return new ContentResult
+            {
+                StatusCode = (int)response.StatusCode,
+                ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json; charset=utf-8",
+                Content = await response.Content.ReadAsStringAsync(token)
+            };
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && error is HttpRequestException or TaskCanceledException)
+        { return StatusCode(503, new { error = "Central API در دسترس نیست." }); }
+    }
+
+    [HttpPost("smpp/channels/{channelId:guid}/runs/{runId:guid}/drain")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(2048)]
+    public Task<IActionResult> DrainSmppRun(Guid channelId, Guid runId, [FromForm] string credential,
+        [FromForm] string payload, CancellationToken token) =>
+        Forward("POST", $"/api/v1/internal/test-lab/smpp/channels/{channelId}/runs/{runId}/drain", credential, payload, token);
+
+    [HttpPost("smpp/runs/{id:guid}/status")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> SmppRunStatus(Guid id, [FromForm] string credential, CancellationToken token) =>
+        Forward("GET", $"/api/v1/internal/test-lab/smpp/runs/{id}", credential, null, token);
+
+    [HttpPost("smpp/runs/{id:guid}/trace")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> SmppRunTrace(Guid id, [FromForm] string credential, CancellationToken token) =>
+        Forward("GET", $"/api/v1/internal/test-lab/smpp/runs/{id}/trace", credential, null, token);
 }
