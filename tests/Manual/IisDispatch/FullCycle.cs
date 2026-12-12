@@ -1,0 +1,285 @@
+using System.Data;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using RabbitMQ.Stream.Client;
+using SmsGateway.Api;
+using SmsGateway.Application;
+using SmsGateway.Domain;
+using SmsGateway.Infrastructure;
+using StackExchange.Redis;
+
+internal sealed class FullCycle(string connection, SqlConnection db, Guid owner, string user,
+    string password, CancellationToken token)
+{
+    private readonly Guid scope = Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
+    private readonly string producer = $"cycle-{owner:N}";
+    private readonly SqlPartScheduler scheduler = new(connection);
+    private long customer;
+    private long submission;
+    private const string Redis = "127.0.0.1:16380";
+
+    private static void Require(bool ok, string step)
+    {
+        if (!ok) throw new InvalidOperationException(step);
+    }
+
+    public async Task<List<long>> AdmitAndPublishAsync()
+    {
+        Require(new SqlConnectionStringBuilder(connection).DataSource.Equals(@".\MainServer", StringComparison.OrdinalIgnoreCase),
+            "Only local development SQL is supported.");
+        await using var seed = new SqlCommand("""
+            SET XACT_ABORT ON; BEGIN TRAN;
+            INSERT customer.Tenants(Code,DisplayName) VALUES(@name,'Full cycle');
+            DECLARE @tenant bigint=SCOPE_IDENTITY();
+            INSERT customer.Customers(TenantId,Code) VALUES(@tenant,@name);
+            DECLARE @c bigint=SCOPE_IDENTITY();
+            INSERT customer.AdmissionCredit VALUES(@c,'IRR',1000);
+            INSERT customer.SettlementPolicies VALUES(1000000000 + @c,'Accepted');
+            INSERT messaging.DispatchOwners VALUES(@c,@owner,1);
+            INSERT integration.StreamProducers VALUES(@name,@name,1);
+            INSERT integration.StreamPublisherAuthorities(ProducerName,StreamName,VirtualHost,ScopeId,Generation)
+                VALUES(@name,@name,'/',@scope,1);
+            INSERT integration.StreamIncarnations(ProducerName,Incarnation) VALUES(@name,@scope);
+            INSERT integration.StreamRelayBudgets(Incarnation,Capacity,ReplayAllowance) VALUES(@scope,100,3);
+            INSERT integration.AdmissionPublisherRoutes(CustomerId,ProducerName) VALUES(@c,@name);
+            INSERT customer.AuthorizedSenders(CustomerId,Sender,ValidFrom,EvidenceId)
+                VALUES(@c,'Cycle',DATEADD(day,-1,SYSUTCDATETIME()),NEWID());
+            INSERT customer.RecipientConsents(CustomerId,Recipient,GrantedAt,EvidenceId)
+                VALUES(@c,'+12025550123',SYSUTCDATETIME(),NEWID());
+            INSERT customer.AdmissionRefundProfiles VALUES(@c,'cycle','Transactional',1,1);
+            COMMIT; SELECT @c;
+            """, db);
+        seed.Parameters.AddWithValue("@name", producer);
+        seed.Parameters.AddWithValue("@owner", owner);
+        seed.Parameters.AddWithValue("@scope", scope);
+        customer = (long)(await seed.ExecuteScalarAsync(token))!;
+        await AdmitAsync();
+        await using var read = Query("""
+            SELECT p.Id FROM messaging.Parts p JOIN messaging.Messages m ON m.Id=p.MessageId
+            JOIN messaging.AdmissionReservations r ON r.SubmissionId=m.SubmissionId
+            JOIN customer.RefundPartScopes f ON f.PartId=p.Id
+            WHERE m.SubmissionId=@s AND r.TotalMinor=30 AND p.ConcatTotal=3 AND p.ConcatIndex=p.Ordinal
+              AND (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId=@c)=970
+            ORDER BY p.Ordinal
+            """);
+        var parts = new List<long>();
+        await using (var rows = await read.ExecuteReaderAsync(token))
+            while (await rows.ReadAsync(token)) parts.Add(rows.GetInt64(0));
+        Require(parts.Count == 3, "Missing parts, scope or reservation.");
+        Console.WriteLine($"submission={submission} customer={customer} parts={string.Join(',', parts)} reserved=30");
+        await PublishAsync();
+        var due = DateTime.UtcNow.AddSeconds(2);
+        foreach (var id in parts) await scheduler.ScheduleAsync(customer, id, due, due.AddMinutes(2), token);
+        Require((await DueAsync()).Count == 0, "Early dispatch.");
+        await Task.Delay(TimeSpan.FromSeconds(2.2), token);
+        Require((await DueAsync()).SequenceEqual(parts), "Missing scheduled parts.");
+        return parts;
+    }
+
+    private SqlCommand Query(string sql)
+    {
+        var cmd = new SqlCommand(sql, db);
+        cmd.Parameters.AddWithValue("@s", submission);
+        cmd.Parameters.AddWithValue("@c", customer);
+        return cmd;
+    }
+
+    private Task<IReadOnlyList<long>> DueAsync() => scheduler.ReadDueAsync(customer, owner, 1, 10, token);
+
+    private async Task AdmitAsync()
+    {
+        var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("https://127.0.0.1:0");
+        var client = builder.Configuration.GetSection("Admission:TrustedClient");
+        client["Sha256"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(secret)));
+        client["ExpiresAt"] = DateTimeOffset.UtcNow.AddMinutes(5).ToString("O");
+        client["CustomerId"] = customer.ToString();
+        client["UnitPriceMinor"] = "10";
+        client["PolicyVersionId"] = (1000000000 + customer).ToString();
+        client["Scope"] = "cycle";
+        client["Currency"] = "IRR";
+        builder.Configuration["ConnectionStrings:SmsGateway"] = connection;
+        await using var api = builder.Build();
+        Delegate handler = TextAdmissionEndpoint.Handle;
+        api.MapPost("/api/v1/internal/text-admissions", handler);
+        await api.StartAsync(token);
+        using var http = new HttpClient(new HttpClientHandler
+        {
+            UseProxy = false, AllowAutoRedirect = false,
+            ServerCertificateCustomValidationCallback = (request, cert, _, _) =>
+                request.RequestUri?.Host == "127.0.0.1" && cert?.Subject == "CN=localhost"
+        });
+        http.DefaultRequestHeaders.Authorization = new("Bearer", secret);
+        http.DefaultRequestHeaders.Add("Idempotency-Key", producer);
+        var body = new TextAdmissionRequest("+12025550123", "Cycle", new string('A', 330));
+        foreach (var replay in new[] { false, true })
+        {
+            using var response = await http.PostAsJsonAsync(api.Urls.Single() + "/api/v1/internal/text-admissions", body, token);
+            response.EnsureSuccessStatusCode();
+            var value = await response.Content.ReadFromJsonAsync<JsonElement>(token);
+            var id = value.GetProperty("submissionId").GetInt64();
+            Require(value.GetProperty("isReplay").GetBoolean() == replay && (!replay || id == submission), "API replay failed.");
+            submission = id;
+        }
+        await api.StopAsync(token);
+    }
+
+    private async Task PublishAsync()
+    {
+        var endpoint = new IPEndPoint(IPAddress.Loopback, 15552);
+        var config = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password,
+            AddressResolver = new AddressResolver(endpoint) };
+        var system = await StreamSystem.Create(config);
+        try
+        {
+            await system.CreateStream(new StreamSpec(producer));
+            var confirmed = new TaskCompletionSource<Confirmation>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writer = await system.CreateRawProducer(new RawProducerConfig(producer)
+            {
+                ConfirmHandler = result => confirmed.TrySetResult(result)
+            });
+            try
+            {
+                await writer.Send(1, new Message(StreamEventPositionReader.EncodeIncarnationMarker(scope)));
+                Require((await confirmed.Task.WaitAsync(token)).Code == ResponseCode.Ok, "Marker unconfirmed.");
+            }
+            finally { await writer.Close(); }
+        }
+        finally { await system.Close(); }
+
+        var pending = new SqlPendingOutbox(connection, producer);
+        var store = new SqlPublicationStore(connection);
+        var id = (await pending.ReadPendingIdsAsync(2, token)).Single();
+        PublishOutboxEvent Publisher(StreamSystemConfig broker) => new(store, new RabbitConfirmedJournal(producer,
+            broker, new SqlPublishingIdStore(connection), new SqlStreamPublisherAuthorityStore(connection),
+            new SqlStreamRelayBudget(connection)));
+        await using (var proxy = new ConfirmationCutRelay(endpoint))
+        {
+            try
+            {
+                await Publisher(config with { Endpoints = [proxy.Endpoint], AddressResolver = new AddressResolver(proxy.Endpoint) })
+                    .ExecuteAsync(id, token);
+                throw new InvalidOperationException("Lost confirmation was recorded.");
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException && proxy.Cut.IsCompletedSuccessfully) { }
+        }
+        Require(await store.ReadPendingAsync(id, token) != null && (await DueAsync()).Count == 0, "Unconfirmed dispatch.");
+        var pump = new OutboxPump(pending, Publisher(config));
+        Require(await pump.RunOnceAsync(2, token) == 1 && await pump.RunOnceAsync(2, token) == 0, "Relay replay failed.");
+        Console.WriteLine($"event={id} RabbitMQ confirmation cut, recovered and confirmed");
+    }
+
+    private async Task RedisCommandAsync(string action)
+    {
+        // Only the disposable container created by the runner for this scope.
+        var start = new ProcessStartInfo("docker") { UseShellExecute = false, CreateNoWindow = true };
+        start.ArgumentList.Add(action);
+        start.ArgumentList.Add($"cycle-redis-{scope:N}");
+        using var process = Process.Start(start)!;
+        await process.WaitForExitAsync(token);
+        Require(process.ExitCode == 0, "Redis fault injection failed.");
+    }
+
+    public async Task TakeAsync(long part, int provider)
+    {
+        var due = await DueAsync();
+        Require(due[0] == part, "Schedule replay returned unexpected work.");
+        using var queue = new RedisReadyQueue(Redis, customer, owner, 1, provider, 1);
+        await queue.RebuildAsync(due, token);
+        if (provider == 1)
+        {
+            await RedisCommandAsync("kill");
+            try
+            {
+                await queue.TakeAsync(token);
+                throw new InvalidOperationException("Redis outage not observed.");
+            }
+            catch (Exception ex) when (ex is RedisConnectionException or RedisTimeoutException) { }
+            await RedisCommandAsync("start");
+            using var recovered = await ConnectionMultiplexer.ConnectAsync(Redis + ",connectRetry=5");
+            Require(!await recovered.GetDatabase().KeyExistsAsync($"sms:dispatch:{{1}}:ready:{customer}:{owner:N}:1"),
+                "Expected an empty Redis after restart.");
+            for (var retry = 0; ; retry++)
+            {
+                try { await queue.RebuildAsync(await DueAsync(), token); break; }
+                catch (RedisConnectionException) when (retry < 50) { await Task.Delay(250, token); }
+            }
+            Console.WriteLine("Redis outage and SQL rebuild verified");
+        }
+        Require(await queue.TakeAsync(token) == null, "Cold window granted a permit.");
+        await Task.Delay(1100, token);
+        Require(await queue.TakeAsync(token) == part, "Wrong queued part.");
+        Require(await queue.TakeAsync(token) == null, "TPS exceeded.");
+    }
+
+    public async Task SettleAsync(SendAttempt attempt, SubmitResult result, DlrReceipt receipt, bool failed)
+    {
+        using var payload = JsonDocument.Parse(receipt.RawPayload);
+        Require(payload.RootElement.GetProperty("outcome").GetString() == (failed ? "Failed" : "Delivered"),
+            "Unexpected DLR outcome.");
+        var capture = new SqlPartSettlement(connection);
+        var operation = Guid.NewGuid();
+        var part = attempt.PartId;
+        if (failed)
+        {
+            // Lose a dedicated SQL session before commit. Recovery must post once.
+            var options = new SqlConnectionStringBuilder(connection) { Pooling = false };
+            await using var lost = new SqlConnection(options.ConnectionString);
+            await lost.OpenAsync(token);
+            await using var tx = (SqlTransaction)await lost.BeginTransactionAsync(token);
+            await using var cmd = new SqlCommand("messaging.CaptureAcceptedPart", lost, tx)
+                { CommandType = CommandType.StoredProcedure };
+            cmd.Parameters.AddWithValue("@Operation", operation);
+            cmd.Parameters.AddWithValue("@Customer", customer);
+            cmd.Parameters.AddWithValue("@Part", part);
+            cmd.Parameters.AddWithValue("@Evidence", result.ResultEventId);
+            Require(await cmd.ExecuteScalarAsync(token) is true, "No tentative capture.");
+            await lost.CloseAsync();
+        }
+        Task<bool> Capture() => capture.CaptureAsync(customer, part, operation, result.ResultEventId, token);
+        Require(await Capture() && !await Capture(), "Capture replay failed.");
+        if (!failed) return;
+        var refund = new SqlPartRefund(connection);
+        const string reason = "DevelopmentTest";
+        var approval = Guid.NewGuid();
+        var approver = Guid.NewGuid();
+        await new SqlRefundRules(connection).PublishAsync(customer, approver, 1000000000 + customer,
+            receipt.ProviderAccount, "Transactional", 1, reason, 10000, 10, DateTime.UtcNow.AddMinutes(-1),
+            DateTime.UtcNow.AddDays(1), true, null, token);
+        await refund.RecordDecisionAsync(customer, part, approval, 10, reason, Guid.NewGuid(), false, token);
+        await refund.RecordDecisionAsync(customer, part, approval, 10, reason, approver, true, token);
+        Task<bool> Refund() => refund.RefundAsync(customer, part, approval, 10, reason, token);
+        Require(await Refund() && !await Refund(), "Refund replay failed.");
+    }
+
+    public async Task VerifyAsync()
+    {
+        Require((await DueAsync()).Count == 0, "Attempted parts became eligible.");
+        await using var cmd = Query("""
+            IF (SELECT COUNT(*) FROM messaging.Submissions WHERE CustomerId=@c) <> 1
+              OR (SELECT COUNT(*) FROM messaging.SendAttempts a JOIN messaging.Parts p ON p.Id=a.PartId
+                  JOIN messaging.Messages m ON m.Id=p.MessageId WHERE m.SubmissionId=@s) <> 3
+              OR (SELECT COUNT(*) FROM customer.AdmissionCapturePostings WHERE SubmissionId=@s) <> 3
+              OR (SELECT COUNT(*) FROM customer.AdmissionRefundLedger WHERE SubmissionId=@s) <> 2
+              OR (SELECT SUM(AmountMinor) FROM customer.AdmissionCaptureLedger WHERE SubmissionId=@s) <> 0
+              OR (SELECT SUM(AmountMinor) FROM customer.AdmissionRefundLedger WHERE SubmissionId=@s) <> 0
+              OR ISNULL((SELECT SUM(AmountMinor) FROM customer.AdmissionCaptureLedger
+                    WHERE SubmissionId=@s AND AccountKind='Captured'),0) <> 30
+              OR ISNULL((SELECT SUM(AmountMinor) FROM customer.AdmissionRefundLedger
+                    WHERE SubmissionId=@s AND AccountKind='Available'),0) <> 10
+              OR (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId=@c) <> 980
+                THROW 51000, 'Full-cycle invariants failed', 1;
+            """);
+        await cmd.ExecuteNonQueryAsync(token);
+        Console.WriteLine($"FULL_CYCLE_PASS submission={submission} attempts=3 captured=30 refund=10 available=980");
+    }
+}

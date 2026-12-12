@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Tx02ConnectionCut/ConfirmationCutRelay.cs" Link="ConfirmationCutRelay.cs" />
     <ProjectReference Include="../../../src/SmsGateway.Api/SmsGateway.Api.csproj" />
   </ItemGroup>
 </Project>

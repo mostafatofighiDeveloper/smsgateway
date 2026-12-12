@@ -12,6 +12,8 @@ using SmsGateway.Application;
 using SmsGateway.Domain;
 using SmsGateway.Infrastructure;
 
+var full = args is ["--full"];
+if (!full && args.Length != 0) throw new ArgumentException("Expected --full or no arguments.");
 var connectionString = Required("TX02_SQL_CONNECTION");
 if (!new SqlConnectionStringBuilder(connectionString).InitialCatalog.Equals("SmsGatewayDB", StringComparison.OrdinalIgnoreCase))
     throw new InvalidOperationException("Use the development SmsGatewayDB.");
@@ -62,7 +64,8 @@ try
     await using var observation = new SqlConnection(connectionString);
     await observation.OpenAsync(token);
     var owner = Guid.NewGuid();
-    var parts = await SeedAsync(observation, owner, token);
+    var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token) : null;
+    var parts = cycle == null ? await SeedAsync(observation, owner, token) : await cycle.AdmitAndPublishAsync();
     var store = new SqlSubmitResultStore(connectionString);
     using var checkHttp = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
     await using var ingress = await QuorumDlrIngress.OpenAsync(broker, queue, token);
@@ -72,6 +75,7 @@ try
         using var health = await checkHttp.GetAsync($"http://127.0.0.1:{profile.Port}/stats", token);
         if (health.StatusCode != HttpStatusCode.OK || !health.Headers.Server.Any(s => s.Product?.Name == "Microsoft-IIS"))
             throw new InvalidOperationException($"Port {profile.Port} did not respond from IIS.");
+        var before = full ? await ReceivedAsync(health, token) : 0;
         using var adapter = new IisSimulatorSubmitter(new Uri($"http://127.0.0.1:{profile.Port}/submit"), profile.SubmitToken, index + 1);
         var submitter = new CountedSubmitter(adapter);
         DlrReceipt? earlyReceipt = null;
@@ -89,14 +93,18 @@ try
             earlyReceipt = await WaitForReceiptAsync(observation, profile.Name, result.ProviderMessageId!, "PendingCorrelation", ct);
         }, token);
         var processor = new SubmitResultProcessor(observationStore, submitter);
-        for (var candidate = 0; candidate < 4; candidate++)
+        var candidates = full ? 1 : 4;
+        for (var candidate = 0; candidate < candidates; candidate++)
         {
-            var attempt = new SendAttempt(Guid.NewGuid(), parts[index * 4 + candidate], index + 1, 1);
-            await store.ClaimAsync(attempt, 1, profile.Name, owner, token);
+            var part = parts[index * candidates + candidate];
+            if (cycle != null) await cycle.TakeAsync(part, index + 1);
+            var attempt = new SendAttempt(Guid.NewGuid(), part, index + 1, 1);
+            if (!await store.ClaimAsync(attempt, 1, profile.Name, owner, token))
+                throw new InvalidOperationException("Claim failed.");
             var result = await processor.SubmitAsync(attempt, 1, profile.Name, owner, token);
             if (result.Outcome == AttemptState.Ambiguous)
             {
-                if (candidate == 3) throw new InvalidOperationException($"No accepted fixture on IIS port {profile.Port}.");
+                if (candidate == candidates - 1) throw new InvalidOperationException($"No accepted fixture on IIS port {profile.Port}.");
                 // Use a distinct synthetic part. Leave this ambiguous attempt parked.
                 continue;
             }
@@ -116,16 +124,31 @@ try
             await ingress.AcceptAsync(duplicate, token);
             await WaitForReceiptAsync(observation, profile.Name, external, "Duplicate", token, duplicate.ReceiptId);
             await RequireUniqueEffectsAsync(observation, receipt, attempt, result, token);
+            if (cycle != null)
+            {
+                await cycle.SettleAsync(attempt, result, receipt, index == 2);
+                using var stats = await checkHttp.GetAsync($"http://127.0.0.1:{profile.Port}/stats", token);
+                if (await ReceivedAsync(stats, token) != before + 1)
+                    throw new InvalidOperationException($"Expected one HTTP submit on {profile.Port}.");
+            }
             Console.WriteLine($"IIS {profile.Port} TX05=durable TX06=accepted DLR=PendingCorrelation->Linked replay=no-extra-effect");
             break;
         }
     }
+    if (cycle != null) await cycle.VerifyAsync();
 }
 finally
 {
     await app.StopAsync();
     await using var cleanup = await broker.CreateChannelAsync();
     await cleanup.QueueDeleteAsync(queue);
+}
+
+static async Task<long> ReceivedAsync(HttpResponseMessage response, CancellationToken token)
+{
+    response.EnsureSuccessStatusCode();
+    using var stats = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token));
+    return stats.RootElement.GetProperty("received").GetInt64();
 }
 
 static string Required(string name) =>
