@@ -18,7 +18,7 @@ using StackExchange.Redis;
 
 internal sealed class FullCycle(string connection, SqlConnection db, Guid owner, string user,
     string password, CancellationToken token, Guid? publisherScope = null, int labParts = 0,
-    Profile? hostedSimulator = null)
+    Profile? hostedSimulator = null, bool failedHostedDlr = false, string? hostedDlrQueue = null)
 {
     private readonly Guid scope = publisherScope ?? Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
     public long Customer => customer;
@@ -308,7 +308,8 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
                 trace = await PanelPostAsync(http, $"{submission}/trace", form);
                 var parts = trace.GetProperty("parts").EnumerateArray().ToArray();
                 if (parts.Length == labParts && parts.All(p => p.TryGetProperty("capturedMinor", out _)
-                    && p.TryGetProperty("receiptId", out _))) break;
+                    && p.TryGetProperty("receiptId", out _)
+                    && p.GetProperty("delivery").GetString() == (failedHostedDlr ? "Failed" : "Delivered"))) break;
                 Require(DateTime.UtcNow < deadline, $"Hosted workers did not finish: {trace}");
                 await Task.Delay(750, token);
             }
@@ -319,7 +320,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
                 var attempts = part.GetProperty("attempts");
                 Require(attempts.GetArrayLength() == 1 && attempts[0].GetProperty("submitOutcome").GetString() == "Accepted"
                     && attempts[0].GetProperty("provider").GetString() == simulator.Name
-                    && part.GetProperty("delivery").GetString() == "Delivered"
+                    && part.GetProperty("delivery").GetString() == (failedHostedDlr ? "Failed" : "Delivered")
                     && part.GetProperty("capturedMinor").GetInt32() == 10
                     && (!part.TryGetProperty("refunds", out var refunds) || refunds.GetArrayLength() == 0),
                     "Unexpected hosted part evidence.");
@@ -352,8 +353,81 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             using var stats = await http.GetAsync($"http://127.0.0.1:{simulator.Port}/stats", token);
             var counts = await stats.Content.ReadFromJsonAsync<JsonElement>(token);
             Require(counts.GetProperty("received").GetInt64() == labParts, "Unexpected simulator submission count.");
-            Console.WriteLine($"TEST_LAB_HOSTED_PASS submission={submission} parts={labParts} captured={labParts * 10} available={1000 - labParts * 10}");
+            if (failedHostedDlr) await VerifyFailedDlrAndRefundAsync(http, form, trace, simulator);
+            if (!failedHostedDlr)
+                Console.WriteLine($"TEST_LAB_HOSTED_PASS submission={submission} parts={labParts} captured={labParts * 10} available={1000 - labParts * 10}");
         }, simulator);
+    }
+
+    private async Task VerifyFailedDlrAndRefundAsync(HttpClient http, Dictionary<string,string> form,
+        JsonElement initialTrace, Profile simulator)
+    {
+        var part = initialTrace.GetProperty("parts")[0];
+        var partId = part.GetProperty("partId").GetInt64();
+        var receiptId = part.GetProperty("receiptId").GetGuid();
+        await using var read = Query("SELECT ProviderAccount, RawPayload, ReceivedAt FROM integration.InboundReceipts WHERE ReceiptId=@receipt;");
+        read.Parameters.Add("@receipt", SqlDbType.UniqueIdentifier).Value = receiptId;
+        string provider;
+        byte[] raw;
+        DateTime received;
+        await using (var row = await read.ExecuteReaderAsync(token))
+        {
+            Require(await row.ReadAsync(token), "Failed DLR receipt missing.");
+            provider = row.GetString(0);
+            raw = row.GetFieldValue<byte[]>(1);
+            received = DateTime.SpecifyKind(row.GetDateTime(2), DateTimeKind.Utc);
+        }
+        Require(provider == simulator.Name, "Unexpected failed receipt scope.");
+        var queue = hostedDlrQueue ?? throw new InvalidOperationException("Missing isolated DLR queue.");
+        var broker = new RabbitMQ.Client.ConnectionFactory
+        { HostName = "127.0.0.1", Port = 15673, UserName = user, Password = password };
+        var duplicateId = Guid.NewGuid();
+        await using (var connection = await broker.CreateConnectionAsync(token))
+        await using (var ingress = await QuorumDlrIngress.OpenAsync(connection, queue, token))
+        {
+            await ingress.AcceptAsync(new DlrReceipt(receiptId, provider, raw, received), token);
+            await ingress.AcceptAsync(new DlrReceipt(duplicateId, provider, raw, DateTime.UtcNow), token);
+        }
+        const string reason = "DevelopmentTest";
+        var operation = Guid.NewGuid();
+        var approver = Guid.NewGuid();
+        var refund = new SqlPartRefund(connection);
+        await new SqlRefundRules(connection).PublishAsync(customer, approver, 1000000000 + customer,
+            simulator.Name, "Transactional", 1, reason, 10000, 10, DateTime.UtcNow.AddMinutes(-1),
+            DateTime.UtcNow.AddDays(1), true, null, token);
+        await refund.RecordDecisionAsync(customer, partId, operation, 10, reason, Guid.NewGuid(), false, token);
+        await refund.RecordDecisionAsync(customer, partId, operation, 10, reason, approver, true, token);
+        Require(await refund.RefundAsync(customer, partId, operation, 10, reason, token)
+            && !await refund.RefundAsync(customer, partId, operation, 10, reason, token), "Refund replay posted twice.");
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (true)
+        {
+            await using var check = Query("""
+                SELECT (SELECT COUNT(*) FROM integration.DlrSemanticEvents WHERE PartId=@part),
+                       (SELECT COUNT(*) FROM customer.DlrFinancialReviewIntents WHERE PartId=@part),
+                       (SELECT COUNT(*) FROM customer.AdmissionCapturePostings WHERE PartId=@part),
+                       (SELECT COUNT(*) FROM customer.AdmissionRefundPostings WHERE CaptureOperationId IN
+                           (SELECT OperationId FROM customer.AdmissionCapturePostings WHERE PartId=@part)),
+                       (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId=@c),
+                       (SELECT COUNT(*) FROM integration.InboundReceipts WHERE ReceiptId=@duplicate AND ProcessingState='Duplicate');
+                """);
+            check.Parameters.Add("@part", SqlDbType.BigInt).Value = partId;
+            check.Parameters.Add("@duplicate", SqlDbType.UniqueIdentifier).Value = duplicateId;
+            await using var row = await check.ExecuteReaderAsync(token);
+            Require(await row.ReadAsync(token), "Financial verification missing.");
+            var unique = Enumerable.Range(0, 4).All(i => row.GetInt32(i) == 1)
+                && row.GetInt64(4) == 1000 && row.GetInt32(5) == 1;
+            if (unique) break;
+            Require(DateTime.UtcNow < deadline, "DLR replay or financial effects did not settle uniquely.");
+            await Task.Delay(250, token);
+        }
+        var trace = await PanelPostAsync(http, $"{submission}/trace", form);
+        var updated = trace.GetProperty("parts")[0];
+        Require(updated.GetProperty("delivery").GetString() == "Failed"
+            && updated.GetProperty("capturedMinor").GetInt32() == 10
+            && updated.GetProperty("refunds").GetArrayLength() == 1,
+            "Panel trace did not reflect the failed DLR and single refund.");
+        Console.WriteLine($"TEST_LAB_HOSTED_FAILED_DLR_PASS submission={submission} part={partId} receipt={receiptId} captured=10 refunded=10 available=1000");
     }
 
     private async Task RedisCommandAsync(string action)
