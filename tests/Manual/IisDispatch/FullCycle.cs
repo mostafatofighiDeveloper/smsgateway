@@ -19,7 +19,7 @@ using StackExchange.Redis;
 internal sealed class FullCycle(string connection, SqlConnection db, Guid owner, string user,
     string password, CancellationToken token, Guid? publisherScope = null, int labParts = 0,
     Profile? hostedSimulator = null, bool failedHostedDlr = false, string? hostedDlrQueue = null,
-    bool interactiveLab = false)
+    bool interactiveLab = false, bool managedLab = false)
 {
     private readonly Guid scope = publisherScope ?? Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
     public long Customer => customer;
@@ -167,7 +167,9 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
 
     private async Task WithPanelAsync(Func<HttpClient, Dictionary<string,string>, Task> action, Profile? simulator = null)
     {
-        var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var secret = managedLab ? Environment.GetEnvironmentVariable("CYCLE_CREDENTIAL")
+            ?? throw new InvalidOperationException("Missing managed credential.")
+            : Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
         builder.WebHost.UseUrls(interactiveLab ? "https://localhost:7211" : "https://localhost:7213");
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -178,6 +180,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             ["TestLab:Messages:Enabled"] = "true", ["TestLab:Messages:CustomerId"] = customer.ToString(),
             ["TestLab:Messages:UnitPriceMinor"] = "10", ["TestLab:Messages:Currency"] = "IRR",
             ["TestLab:Messages:Scope"] = "test-lab", ["TestLab:Messages:PolicyVersionId"] = (1000000000 + customer).ToString(),
+            ["TestLab:Messages:MaxAccepted"] = managedLab ? "5" : "0",
             ["DispatchScheduling:Enabled"] = "true", ["DispatchScheduling:CustomerId"] = customer.ToString(),
             ["DispatchScheduling:Endpoint"] = "http://127.0.0.1:5221/submit"
         });
@@ -208,6 +211,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             "name=\"__RequestVerificationToken\" type=\"hidden\" value=\"([^\"]+)\"").Groups[1].Value;
         Require(csrf.Length > 0 && page.Contains("messageForm", StringComparison.Ordinal), "Panel form missing.");
         if (interactiveLab) Console.WriteLine($"TEST_LAB_INTERACTIVE_READY credential={secret} customer={customer}");
+        if (managedLab) Console.WriteLine($"TEST_LAB_MANAGED_READY customer={customer}");
         await action(http, new() { ["credential"] = secret, ["__RequestVerificationToken"] = csrf });
         await api.StopAsync(token);
     }
@@ -294,19 +298,26 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
     {
         await WithPanelAsync(async (http, form) =>
         {
-            if (interactiveLab)
+            var completed = 0;
+            var stopFile = managedLab ? Environment.GetEnvironmentVariable("CYCLE_STOP_FILE")
+                ?? throw new InvalidOperationException("Missing managed stop file.") : null;
+            while (true)
             {
-                var until = DateTime.UtcNow.AddSeconds(90);
+            if (interactiveLab || managedLab)
+            {
+                var until = DateTime.UtcNow.AddSeconds(managedLab ? 900 : 90);
                 while (true)
                 {
                     await using var find = Query("""
                         SELECT TOP(1) s.Id FROM messaging.Submissions s
                         JOIN messaging.IdempotencyClaims k ON k.SubmissionId=s.Id AND k.CustomerId=@c
-                        WHERE s.CustomerId=@c AND k.ClientScope='test-lab' AND k.[Key] LIKE 'lab-%'
+                        WHERE s.CustomerId=@c AND s.Id>@last AND k.ClientScope='test-lab' AND k.[Key] LIKE 'lab-%'
                         ORDER BY s.Id;
                         """);
+                    find.Parameters.Add("@last", SqlDbType.BigInt).Value = submission;
                     var value = await find.ExecuteScalarAsync(token);
                     if (value is long id) { submission = id; break; }
+                    if (managedLab && (File.Exists(stopFile) || completed >= 5)) return;
                     Require(DateTime.UtcNow < until, "No message was submitted from the open panel.");
                     await Task.Delay(500, token);
                 }
@@ -365,7 +376,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
                 if (rows.GetInt32(0) == labParts)
                 {
                     await rows.NextResultAsync(token);
-                    Require(await rows.ReadAsync(token) && rows.GetInt64(0) == 1000 - 10 * labParts, "Unexpected available balance.");
+                    Require(await rows.ReadAsync(token) && rows.GetInt64(0) == 1000 - 10 * labParts * (completed + 1), "Unexpected available balance.");
                     break;
                 }
                 Require(retry < 20, "Settlement jobs were not completed.");
@@ -374,10 +385,13 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             }
             using var stats = await http.GetAsync($"http://127.0.0.1:{simulator.Port}/stats", token);
             var counts = await stats.Content.ReadFromJsonAsync<JsonElement>(token);
-            Require(counts.GetProperty("received").GetInt64() == labParts, "Unexpected simulator submission count.");
+            Require(counts.GetProperty("received").GetInt64() == labParts * (completed + 1), "Unexpected simulator submission count.");
             if (failedHostedDlr) await VerifyFailedDlrAndRefundAsync(http, form, trace, simulator);
             if (!failedHostedDlr)
-                Console.WriteLine($"TEST_LAB_HOSTED_PASS submission={submission} parts={labParts} captured={labParts * 10} available={1000 - labParts * 10}");
+                Console.WriteLine($"TEST_LAB_HOSTED_PASS submission={submission} parts={labParts} captured={labParts * 10} available={1000 - labParts * 10 * (completed + 1)}");
+            completed++;
+            if (!managedLab) return;
+            }
         }, simulator);
     }
 

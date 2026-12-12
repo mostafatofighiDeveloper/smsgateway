@@ -59,6 +59,8 @@ Tx14Bytes now needs management read access and validates effective retention. In
 
 ## مسیریابی شبیه‌ساز در توسعه
 
+Test Lab دارای TestRun محلی محدود با کنترل Start/Status/Stop از Admin و Central API است. هر اجرا مشتری مصنوعی و صف‌های اختصاصی می‌سازد و پس از توقف منابع موقت را جمع می‌کند. شواهد دو پیام و محدودیت‌های بازیابی در IMPLEMENTATION_STATUS.md ثبت شده‌اند؛ این مسیر برای تولید فعال نیست.
+
 در DispatchScheduling با Enabled=true و Redis، آرایهٔ Scopes شامل CustomerId، OwnerId و Epoch منطبق با مالک SQL و آرایهٔ Routes شامل Id، Name، Endpoint، Token، Customers، Capacity، Tps، Priority و CostMinor را در تنظیمات محلی تعریف کنید. Token محرمانه است. فقط آدرس loopback با مسیر /submit مجاز است. Customers فهرست مجاز شناسه‌های سراسری مشتری در SQL است. هر حساب در یک میزبان یک بار تعریف می‌شود. بدون Routes مسیر تک‌حساب قبلی برقرار است.
 
 پس از تأیید انتشار و رسیدن موعد، فقط حساب‌های مجاز با نام مطابق /stats و ظرفیت آزاد بررسی می‌شوند. عدد اولویت کمتر، سپس هزینهٔ کمتر در واحد یکسان، ظرفیت آزاد بیشتر و شناسهٔ کمتر برنده است. نبود مجوز TPS مشترک Redis انتخاب بعدی را فعال می‌کند. ظرفیت از remaining و سقف هم‌زمانی محلی برآورد می‌شود. انتخاب جایگزین پیش از claim است. پس از ثبت قصد ارسال، نتیجهٔ مبهم نیازمند تطبیق است. هزینهٔ مسیر قیمت رزروشدهٔ مشتری را تغییر نمی‌دهد.

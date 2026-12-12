@@ -13,10 +13,11 @@ using SmsGateway.Domain;
 using SmsGateway.Infrastructure;
 
 var hostedLoad = args.Length==10 && args[0]=="--hosted-load";
-var labHosted = args is ["--lab-hosted-single"] or ["--lab-hosted-multipart"] or ["--lab-hosted-failed"] or ["--lab-hosted-interactive"];
+var labHosted = args is ["--lab-hosted-single"] or ["--lab-hosted-multipart"] or ["--lab-hosted-failed"] or ["--lab-hosted-interactive"] or ["--lab-hosted-managed"];
 var failedDlr = args is ["--lab-hosted-failed"];
 var interactiveLab = args is ["--lab-hosted-interactive"];
-var labParts = args is ["--lab-single"] or ["--lab-hosted-single"] or ["--lab-hosted-failed"] or ["--lab-hosted-interactive"] ? 1
+var managedLab = args is ["--lab-hosted-managed"];
+var labParts = args is ["--lab-single"] or ["--lab-hosted-single"] or ["--lab-hosted-failed"] or ["--lab-hosted-interactive"] or ["--lab-hosted-managed"] ? 1
     : args is ["--lab-multipart"] or ["--lab-hosted-multipart"] ? 3 : 0;
 var full = args is ["--full"] || labParts != 0;
 var routing = args is ["--routing", _];
@@ -35,7 +36,7 @@ if (profiles.Length != 3 || !profiles.Select(p => p.Port).Order().SequenceEqual(
     || profiles.Select(p => p.GatewayPort).Distinct().Count() != 1)
     throw new InvalidOperationException("Expected three IIS profiles on ports 5191–5193 with one callback port.");
 
-using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(hostedLoad ? 5 : 2));
+using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(managedLab ? 20 : hostedLoad ? 5 : 2));
 var token = limit.Token;
 var rabbitPort = int.TryParse(Environment.GetEnvironmentVariable("TX02_RABBIT_PORT"), out var configuredPort) ? configuredPort : 5673;
 var user = Required("TX02_RABBIT_USER");
@@ -87,7 +88,7 @@ try
     var owner = Guid.NewGuid();
     var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token, labParts: labParts,
         hostedSimulator: labHosted ? profiles[0] : null, failedHostedDlr: failedDlr, hostedDlrQueue: queue,
-        interactiveLab: interactiveLab) : null;
+        interactiveLab: interactiveLab, managedLab: managedLab) : null;
     var parts = cycle == null ? await SeedAsync(observation, owner, token) : await cycle.AdmitAndPublishAsync();
     if (labHosted) return;
     var store = new SqlSubmitResultStore(connectionString);

@@ -112,4 +112,19 @@ public sealed class TestLabController(IHttpClientFactory clients, IConfiguration
     [RequestSizeLimit(1024)]
     public Task<IActionResult> TraceMessage(long id, [FromForm] string credential, CancellationToken token) =>
         Forward("GET", $"/api/v1/internal/test-lab/messages/{id}", credential, null, token);
+
+    [HttpPost("runs/status")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> TestRunStatus([FromForm] string credential, CancellationToken token) =>
+        Forward("GET", "/api/v1/internal/test-lab/runs/", credential, null, token);
+
+    [HttpPost("runs/start")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> StartTestRun([FromForm] string credential, CancellationToken token) =>
+        Forward("POST", "/api/v1/internal/test-lab/runs/", credential, null, token);
+
+    [HttpPost("runs/{id:guid}/stop")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> StopTestRun(Guid id, [FromForm] string credential, CancellationToken token) =>
+        Forward("POST", $"/api/v1/internal/test-lab/runs/{id}/stop", credential, null, token);
 }

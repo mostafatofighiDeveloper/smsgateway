@@ -8,6 +8,7 @@ namespace SmsGateway.Api;
 
 public static class TestLabMessageEndpoint
 {
+    private static int boundedRunAttempts;
     private static readonly FixedWindowRateLimiter Limiter = new(new FixedWindowRateLimiterOptions
     {
         PermitLimit = 6, Window = TimeSpan.FromMinutes(1), AutoReplenishment = true
@@ -46,6 +47,9 @@ public static class TestLabMessageEndpoint
             return Results.Problem("A dedicated simulator dispatch scope is required.", statusCode: 503);
         using var permit = Limiter.AttemptAcquire();
         if (!permit.IsAcquired) return Results.StatusCode(429);
+        var maxAccepted = scope.GetValue<int>("MaxAccepted");
+        if (maxAccepted > 0 && Interlocked.Increment(ref boundedRunAttempts) > maxAccepted)
+            return Results.StatusCode(429);
         return await TextAdmissionEndpoint.AdmitAsync(new("+12025550123", "Cycle", request.Text),
             $"lab-{request.Key:N}", scope, settings, 3, token);
     }

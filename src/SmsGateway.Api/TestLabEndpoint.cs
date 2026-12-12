@@ -11,7 +11,7 @@ internal static class TestLabEndpoint
         string State, SimulatorStats? Stats);
 
     internal static async Task<IResult> Status(HttpContext context, IConfiguration configuration,
-        TestLabRedisProbe redisProbe, IHttpClientFactory clients, CancellationToken token)
+        TestLabRedisProbe redisProbe, TestLabRunManager runManager, IHttpClientFactory clients, CancellationToken token)
     {
         if (!context.Request.IsHttps || !context.Request.Host.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
             || !context.RequestServices.GetRequiredService<IHostEnvironment>().IsDevelopment()
@@ -112,6 +112,7 @@ internal static class TestLabEndpoint
         var architecture = new List<object>
         {
             new { id = "central-api", name = "Central API", state = "RESPONDING", evidence = "پاسخ همین درخواست" },
+            new { id = "test-run", name = "TestRun ایزوله", state = configuration.GetValue<bool>("TestLab:TestRuns:Enabled") ? runManager.State : "NOT_CONFIGURED", evidence = "وضعیت واقعی فرایند آزمون؛ جزئیات در کنترل TestRun" },
             new { id = "admission", name = "پذیرش پیام", state = "NOT_SAMPLED", evidence = "شواهد هر پذیرش با شناسهٔ آن در بخش ردیابی دیده می‌شود" },
             new { id = "sql", name = "SQL Admission / Outbox", state = sqlState, evidence = "نمونه‌برداری خواندنی SQL" },
             new { id = "rabbit-streams", name = "RabbitMQ Streams", state = "NOT_AVAILABLE", evidence = "offset و نرخ Stream خوانده نمی‌شود" },
@@ -142,7 +143,7 @@ internal static class TestLabEndpoint
             architecture,
             support = new { simulatorManagement = "VERSIONED_HTTP",
                 messageTrace = configuration.GetValue<bool>("TestLab:Messages:Enabled") ? "DEVELOPMENT_ENABLED" : "NOT_CONFIGURED",
-                testRuns = "NOT_IMPLEMENTED",
+                testRuns = configuration.GetValue<bool>("TestLab:TestRuns:Enabled") ? "BOUNDED_LOCAL" : "NOT_CONFIGURED",
                 rabbitQueueDepths = "NOT_AVAILABLE", redisQueueDepths = "NOT_AVAILABLE", performanceMetrics = "NOT_AVAILABLE" }
         });
     }

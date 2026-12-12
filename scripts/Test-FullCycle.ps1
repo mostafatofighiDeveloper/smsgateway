@@ -1,14 +1,17 @@
 #requires -Version 7.4
-param([switch]$Routing, [switch]$HostedLoad, [ValidateSet(0,1,3)][int]$TestLabParts = 0, [switch]$TestLabHosted, [switch]$TestLabFailedDlr, [switch]$TestLabInteractive)
+param([switch]$Routing, [switch]$HostedLoad, [ValidateSet(0,1,3)][int]$TestLabParts = 0, [switch]$TestLabHosted, [switch]$TestLabFailedDlr, [switch]$TestLabInteractive, [switch]$TestLabManaged)
 $ErrorActionPreference = 'Stop'
 if ($TestLabParts -and ($Routing -or $HostedLoad)) { throw 'Select only one test mode.' }
 if ($TestLabHosted -and !$TestLabParts) { throw 'Select -TestLabParts 1 or 3 for the hosted test.' }
 if ($TestLabFailedDlr -and (!$TestLabHosted -or $TestLabParts -ne 1)) { throw 'Failed DLR requires -TestLabHosted -TestLabParts 1.' }
 if ($TestLabInteractive -and (!$TestLabHosted -or $TestLabFailedDlr -or $TestLabParts -ne 1)) { throw 'Interactive lab requires -TestLabHosted -TestLabParts 1.' }
+if ($TestLabManaged -and (!$TestLabHosted -or $TestLabInteractive -or $TestLabFailedDlr -or $TestLabParts -ne 1 -or !$env:CYCLE_STOP_FILE -or !$env:CYCLE_CREDENTIAL)) { throw 'Managed lab requires a dedicated stop file and credential.' }
 $repo = Split-Path $PSScriptRoot -Parent
 $project = Join-Path $repo 'tests/Manual/IisDispatch'
-dotnet build $project -c Release -v:q
-if ($LASTEXITCODE) { throw 'Build failed.' }
+if (!$TestLabManaged) {
+    dotnet build $project -c Release -v:q
+    if ($LASTEXITCODE) { throw 'Build failed.' }
+}
 $scope = [guid]::NewGuid().ToString('N')
 $previous = @{}
 foreach ($key in 'CYCLE_SCOPE','TX02_RABBIT_USER','TX02_RABBIT_PASSWORD','TX02_RABBIT_PORT','TX02_SQL_CONNECTION','IIS_SIM_PROFILES','RABBITMQ_DEFAULT_USER','RABBITMQ_DEFAULT_PASS','TESTLAB_FIXTURE_PROFILES') {
@@ -115,7 +118,7 @@ try {
     if ($TestLabParts) {
         $prefix = if ($TestLabHosted) { '--lab-hosted' } else { '--lab' }
         $suffix = if ($TestLabParts -eq 1) { 'single' } else { 'multipart' }
-        $mode = if ($TestLabInteractive) { '--lab-hosted-interactive' } elseif ($TestLabFailedDlr) { '--lab-hosted-failed' } else { "$prefix-$suffix" }
+        $mode = if ($TestLabManaged) { '--lab-hosted-managed' } elseif ($TestLabInteractive) { '--lab-hosted-interactive' } elseif ($TestLabFailedDlr) { '--lab-hosted-failed' } else { "$prefix-$suffix" }
         dotnet run --project $project -c Release --no-build -- $mode
     } elseif ($HostedLoad) {
         $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($env:TX02_RABBIT_USER):$($env:TX02_RABBIT_PASSWORD)"))

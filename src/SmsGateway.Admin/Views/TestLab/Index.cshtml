@@ -68,6 +68,15 @@
         </form>
     </section>
     <section>
+        <h2>اجرای ایزولهٔ TestRun</h2>
+        <p>حداکثر پنج پیام تک‌بخشی مصنوعی؛ مشتری، شبیه‌ساز و صف‌های اختصاصی فقط برای این اجرا ساخته می‌شوند. توقف پس از پایان پیام در حال پردازش، منابع موقت را جمع می‌کند.</p>
+        <button id="runStart" type="button">راه‌اندازی محیط آزمایشی</button>
+        <button id="runStop" type="button" disabled>توقف ایمن</button>
+        <p id="runState" role="status">وضعیت هنوز خوانده نشده است.</p>
+        <p id="runCompleted"></p>
+        <a id="runPanel" href="#" target="_blank" rel="noopener" hidden>باز کردن پنل ارسال ایزوله</a>
+    </section>
+    <section>
         <h2>ارسال و ردیابی پیام آزمایشی</h2>
         <form id="messageForm">
             <label>متن مصنوعی <textarea required maxlength="480" name="text" rows="3"></textarea></label>
@@ -88,7 +97,7 @@
     <section>
         <h2>قابلیت‌های پشتیبانی‌نشده</h2>
         <div id="support" class="grid"></div>
-        <p>Test Run، نمودار عملکرد، SMPP و ساخت خودکار میزبان Simulator هنوز در دسترس نیستند.</p>
+        <p>نمودار عملکرد، SMPP و ساخت خودکار میزبان Simulator هنوز در دسترس نیستند.</p>
     </section>
 </main>
 <script>
@@ -133,6 +142,50 @@
     form.addEventListener('submit',async e=>{e.preventDefault(); await refresh(); if(timer===null){timer=setInterval(refresh,10000);stop.disabled=false;}});
     stop.addEventListener('click',()=>{if(timer!==null)clearInterval(timer);timer=null;stop.disabled=true;});
     window.addEventListener('pagehide',()=>{if(timer!==null)clearInterval(timer);});
+
+    const runState=document.getElementById('runState');
+    const runCompleted=document.getElementById('runCompleted');
+    const runPanel=document.getElementById('runPanel');
+    const runStart=document.getElementById('runStart');
+    const runStop=document.getElementById('runStop');
+    let activeRun=null, runTimer=null;
+    async function runRequest(path) {
+        const body=new URLSearchParams(new FormData(form));
+        const response=await fetch('/Admin/TestLab/runs/'+path,{method:'POST',body,cache:'no-store'});
+        const data=await response.json().catch(()=>null);
+        if(!response.ok) throw new Error(data?.detail ?? `پاسخ API: ${response.status}`);
+        return data;
+    }
+    async function updateRun(data) {
+        activeRun=data.runId;
+        runState.textContent=`وضعیت: ${data.state} · شناسه: ${data.runId ?? '—'}` + (data.error ? ` · ${data.error}` : '');
+        runCompleted.textContent=`پیام‌های تکمیل‌شده: ${(data.completed ?? []).join('، ') || 'هنوز هیچ‌کدام'}`;
+        runStart.disabled=['STARTING','RUNNING','STOPPING'].includes(data.state);
+        runStop.disabled=!['STARTING','RUNNING'].includes(data.state);
+        runPanel.hidden=!data.panelUrl;
+        if(data.panelUrl) runPanel.href=data.panelUrl;
+        if(['STOPPED','FAILED','IDLE'].includes(data.state) && runTimer!==null){clearInterval(runTimer);runTimer=null;}
+    }
+    async function pollRun() {
+        if(!credential.value) return;
+        try { await updateRun(await runRequest('status')); }
+        catch(error) { runState.textContent=error.message ?? 'خطای خواندن TestRun'; }
+    }
+    function scheduleRunPoll() { if(runTimer===null) runTimer=setInterval(pollRun,2000); }
+    runStart.addEventListener('click',async()=>{
+        if(!form.reportValidity()) return;
+        runStart.disabled=true;
+        try { await updateRun(await runRequest('start')); scheduleRunPoll(); }
+        catch(error){runState.textContent=error.message ?? 'راه‌اندازی ناموفق';runStart.disabled=false;}
+    });
+    runStop.addEventListener('click',async()=>{
+        if(!activeRun) return;
+        runStop.disabled=true;
+        try { await updateRun(await runRequest(activeRun+'/stop')); scheduleRunPoll(); }
+        catch(error){runState.textContent=error.message ?? 'توقف ناموفق';runStop.disabled=false;}
+    });
+    form.addEventListener('submit',()=>{setTimeout(pollRun,0);});
+    window.addEventListener('pagehide',()=>{if(runTimer!==null)clearInterval(runTimer);});
 
     const messageForm = document.getElementById('messageForm');
     const traceForm = document.getElementById('traceForm');
