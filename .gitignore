@@ -1,6 +1,7 @@
 **/bin/
 **/obj/
 .vs/
+/.dotnet/
 .env
 .env.*
 !.env.example
