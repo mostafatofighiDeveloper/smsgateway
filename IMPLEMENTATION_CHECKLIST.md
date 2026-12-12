@@ -251,7 +251,7 @@
 - [x] خواندن محدود XLSX: فقط ۱۰ مقدار اول ستون متنی `mobile`؛ اجرای یک Run با ۱۰ Submit پذیرفته، ۱۰ DLR ثبت‌شده و Trace SQL
 - [x] مسیر دریافت‌محور DLR برای Run موجود؛ فقط اتصال/دریافت، بدون Submit جدید، با Quorum ایزوله و ثبت پس از اثر پایدار
 - [x] ثبت و نمایش mode/status bind، تعداد EnquireLink، مدت و نتیجهٔ Drain؛ تطبیق شناسهٔ DLR با Submit پذیرفته‌شدهٔ همان Run پیش از Quorum/ACK
-- [ ] بازیابی ۹٬۷۹۴ DLR برای Run `2aa2a280-0546-410d-9fd8-6ca5d183ddf9`: `transceiver` و `receiver` هر دو bind موفق و پاسخ EnquireLink داشتند اما در poll شصت‌ثانیه‌ای DLRی نرسید؛ مشاهدهٔ صف، replay و retention سمت Simulator هنوز لازم است
+- [ ] بازیابی ۹٬۷۹۴ DLR برای Run `2aa2a280-0546-410d-9fd8-6ca5d183ddf9`: هر دو bind موفق بودند اما DLRی نرسید؛ سورس موجود در مخزن مربوط به Simulator دیگری است. برای ادامه، دسترسی فقط‌خواندنی مدیریتی/سورس Simulator SMPP یا خروجی صف، شناسه‌های Provider، retention و لاگ replay لازم است؛ مورد تا دریافت این شواهد باز می‌ماند.
 - [x] مسیر Admin MVC تا API برای Drain با antiforgery؛ شناسهٔ Run قبلی حفظ و وضعیت SQL بازخوانی شد
 - [ ] آزمون تعاملی JavaScript در مرورگر برای چرخهٔ Drain
 - پذیرش کامل نسخهٔ پایه تا تکمیل موارد ضروری بالا و آزمون محیطی تأیید نشده است؛ جزئیات دقیق در IMPLEMENTATION_STATUS.md و DEVELOPMENT.md ثبت شده است.
