@@ -15,8 +15,12 @@ if (!new SqlConnectionStringBuilder(connection).InitialCatalog.Equals("SmsGatewa
 var manifest = Environment.GetEnvironmentVariable("IIS_SIM_PROFILES")
     ?? @"D:\SmsGateway\ProviderSimulator\operator\profiles.json";
 using var profiles = JsonDocument.Parse(await File.ReadAllTextAsync(manifest));
-var profile = profiles.RootElement[0];
+var redisTest = Environment.GetEnvironmentVariable("TX03_REDIS_TEST_PORT");
+var profileIndex = int.Parse(Environment.GetEnvironmentVariable("TX03_PROFILE_INDEX") ?? "0");
+var profile = profiles.RootElement[profileIndex];
 var port = profile.GetProperty("Port").GetInt32();
+if (port != 5191 + profileIndex || profileIndex is < 0 or > 2)
+    throw new InvalidOperationException("Unexpected IIS fixture port.");
 var provider = profile.GetProperty("Name").GetString()!;
 var token = profile.GetProperty("SubmitToken").GetString()!;
 using var http = new HttpClient(new HttpClientHandler { UseProxy = false });
@@ -38,11 +42,13 @@ if (args is ["--worker", var customerArg, var ownerArg])
         ["DispatchScheduling:CustomerId"] = customerArg,
         ["DispatchScheduling:OwnerId"] = ownerArg,
         ["DispatchScheduling:Epoch"] = "1",
-        ["DispatchScheduling:ProviderAccountId"] = "1",
+        ["DispatchScheduling:ProviderAccountId"] = (profileIndex + 1).ToString(),
         ["DispatchScheduling:ProviderAccount"] = provider,
         ["DispatchScheduling:Endpoint"] = endpoint,
         ["DispatchScheduling:Token"] = token,
-        ["DispatchScheduling:BatchSize"] = "1",
+        ["DispatchScheduling:Redis"] = redisTest == null ? null : $"127.0.0.1:{int.Parse(redisTest)}",
+        ["DispatchScheduling:ProviderTps"] = redisTest == null ? "0" : "1",
+        ["DispatchScheduling:BatchSize"] = "4",
         ["DispatchScheduling:PollMilliseconds"] = "200"
     });
     builder.Services.AddDispatchScheduling(builder.Configuration);
@@ -107,6 +113,11 @@ await using(var mark=new SqlCommand("""
     await mark.ExecuteNonQueryAsync();
 }
 var before=await ReceivedAsync();
+if (redisTest != null)
+{
+    await VerifyRecoveryAsync();
+    return;
+}
 using var first=StartWorker();
 try
 {
@@ -131,6 +142,47 @@ try
     Console.WriteLine("TX03_IIS_DUE_EXPIRY_AMBIGUOUS_KILL_RESTART_NO_RESEND_PASSED");
 }
 finally { await StopAsync(first); }
+
+async Task VerifyRecoveryAsync()
+{
+    // The runner disconnects the isolated Redis before the part becomes due.
+    using var worker = StartWorker();
+    try
+    {
+        await Task.Delay(7500);
+        if (worker.HasExited || await ReceivedAsync() != before || await AttemptCountAsync(parts[0]) != 0)
+            throw new InvalidOperationException("Worker exited or submitted during outage.");
+        Console.WriteLine($"REDIS_OFFLINE_OK {port}");
+        var deadline = DateTime.UtcNow.AddSeconds(50);
+        while (DateTime.UtcNow < deadline && await ResultCountAsync(parts[0]) == 0)
+            await Task.Delay(200);
+        if (await ResultCountAsync(parts[0]) != 1)
+            throw new InvalidOperationException("Missing accepted SQL result after Redis recovery.");
+        await Task.Delay(1600);
+        if (await ReceivedAsync() != before + 1 || await AttemptCountAsync(parts[0]) != 1
+            || await AttemptCountAsync(parts[1]) != 0 || await AttemptCountAsync(parts[2]) != 1
+            || await AttemptCountAsync(parts[3]) != 0)
+            throw new InvalidOperationException("Unexpected submit count after rebuild.");
+        Console.WriteLine($"REDIS_REBUILT_ONCE {port}");
+        var broker = $"127.0.0.1:{int.Parse(redisTest!)}";
+        var account = customer + 100000;
+        using var left = new RedisReadyQueue(broker, customer, owner, 1, account, 1);
+        using var right = new RedisReadyQueue(broker, customer + 1, Guid.NewGuid(), 1, account, 1);
+        await left.RebuildAsync([long.MaxValue], default);
+        await right.RebuildAsync([2], default);
+        if (await left.TakeAsync(default) != null) throw new Exception("Missing cold-start guard.");
+        await Task.Delay(1100);
+        var grants = await Task.WhenAll(left.TakeAsync(default), right.TakeAsync(default));
+        if (grants.Count(id => id.HasValue) != 1) throw new Exception("Shared TPS exceeded.");
+        await Task.Delay(1100);
+        var next = await Task.WhenAll(left.TakeAsync(default), right.TakeAsync(default));
+        if (next.Count(id => id.HasValue) != 1 ||
+            (grants[0] ?? next[0]) != long.MaxValue || (grants[1] ?? next[1]) != 2)
+            throw new Exception("Queue lost a throttled part.");
+        Console.WriteLine($"REDIS_SHARED_TPS_OK {port}");
+    }
+    finally { await StopAsync(worker); }
+}
 
 Process StartWorker()
 {

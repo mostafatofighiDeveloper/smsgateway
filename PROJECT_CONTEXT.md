@@ -52,3 +52,5 @@ TX14Bytes hosts local byte observations. SQL rejects stale capacity and retains 
 Tx14Bytes now needs management read access and validates effective retention. Incompatible samples invalidate admission capacity until a valid refresh.
 
 در محیط کار، سه شبیه‌ساز محلی IIS با SQL و RabbitMQ برای آزمون TX05 تا TX08 تأیید شدند. [گزارش اجرا](IIS_DISPATCH_E2E_REPORT.md)
+
+در TX03، با تنظیم هم‌زمان DispatchScheduling:Redis و DispatchScheduling:ProviderTps، صف شناسه‌های آماده به تفکیک مشتری، مالک، epoch و حساب ارائه‌دهنده از SQL بازسازی می‌شود. مجوزهای یک حساب بین مشتریان مشترک‌اند. [راهنمای اجرا](DEVELOPMENT.md)

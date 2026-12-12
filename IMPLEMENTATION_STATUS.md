@@ -226,3 +226,11 @@ TX01 text admission: server-owned GSM-7/UCS-2 segmentation and 16-bit concatenat
 ## محیط کار ۲۰۲۶-۱۲-۱۲
 
 آزمون IisDispatch برای هر سه شبیه‌ساز IIS با SQL و RabbitMQ موفق بود. بررسی تداخل نام سایت و App Pool در اسکریپت ثبت اصلاح شد. جزئیات در [گزارش IIS](IIS_DISPATCH_E2E_REPORT.md) ثبت شده است.
+
+## TX03 و بازیابی Redis در ۲۰۲۶-۱۲-۱۲
+
+با SDK 10.0.103 و سه شبیه‌ساز محلی IIS، فرمان `pwsh -NoProfile -File scripts/Test-RedisDispatch.ps1` پس از تأیید اتصال سه زمان‌بند، Redis آزمایشی را قطع و بدون داده راه‌اندازی کرد. در اجرای نهایی روی هر سه پورت 5191 تا 5193، هنگام قطعی درخواست جدیدی ثبت نشد. پس از بازیابی هر سایت یک درخواست و SQL یک تلاش و نتیجهٔ Accepted برای بخش مجاز ثبت کرد. بخش منقضی، آینده و دارای تلاش مبهم ارسال نشدند. آزمون مستقل دو مشتری با یک حساب و TPS=1 در هر سه اجرا یک مجوز هم‌زمان داد و پس از ۱٫۱ ثانیه بخش باقی‌مانده را تحویل داد.
+
+اجرای اول با توقف Docker مختل شد. در اجرای بعدی روی 5192 رد تصادفی شبیه‌ساز نتیجهٔ Ambiguous ساخت و شرط Accepted برقرار نشد. اجرای موفق با داده‌های جدید انجام شد. هیچ پیامک واقعی ارسال نشد.
+
+رگرسیون جداگانهٔ `dotnet run --project tests/Manual/IisDispatch -c Release` برای هر سه سایت با RabbitMQ و SQL، پیوند DLR و بازپخش بدون اثر اضافه را تأیید کرد. `dotnet build SmsGateway.slnx -c Release -v:q` بدون خطا و هشدار، `dotnet test SmsGateway.slnx -c Release --no-build` با ۲۳ موفقیت و `pwsh -File scripts/Test-Architecture.ps1` با شش گراف موفق پایان یافت.

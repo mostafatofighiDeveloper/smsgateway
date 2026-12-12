@@ -2,6 +2,14 @@
 
 Requires .NET SDK 10.0.103 and PowerShell.
 
+### Redis scheduling with local IIS simulators
+
+For an enabled DispatchScheduling worker, set DispatchScheduling__Redis=127.0.0.1:6379 and DispatchScheduling__ProviderTps=12 together. Use the same Redis database, numeric account ID and limit for every worker sharing an account. Match the simulator limits (12, 8 and 4 respectively). Omit both keys for the existing SQL-only mode. Redis mode stops issuing new permits on disconnect. An already authorized attempt may finish.
+
+Each poll replaces the next BatchSize eligible IDs (1–100) in SQL order. SQL remains authoritative for confirmation, ownership, scheduling, expiry, cancellation and attempts. Redis atomically pops one ID per permit in a rolling second using Redis time. Missing rate history imposes a one-second wait. A lost pop before claim is recovered on the next poll. An outstanding claim must expire first. Use a dedicated Redis with no eviction. TPS caps permit grants, not measured network throughput.
+
+Run `pwsh -NoProfile -File scripts/Test-RedisDispatch.ps1` with PowerShell 7.4+, Docker, the local development SQL configuration and three idle IIS simulators. The script starts its own disposable Redis on loopback port 16379, verifies active clients, kills and restarts only that container, and removes it afterwards. Synthetic SQL records remain for inspection. Simulated random failures can produce Ambiguous and fail the acceptance assertion. Inspect the result before running a new fixture. Never retry an ambiguous attempt.
+
     dotnet build SmsGateway.slnx --configuration Release
     pwsh -File scripts/Test-Architecture.ps1
     dotnet run --project src/SmsGateway.Api

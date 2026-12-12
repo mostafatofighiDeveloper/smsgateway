@@ -6,7 +6,8 @@ using SmsGateway.Infrastructure;
 namespace SmsGateway.Api;
 
 public sealed record DispatchSchedulingOptions(string Sql, long CustomerId, Guid OwnerId, long Epoch,
-    long ProviderAccountId, string ProviderAccount, Uri Endpoint, string Token, int BatchSize, int PollMilliseconds);
+    long ProviderAccountId, string ProviderAccount, Uri Endpoint, string Token, int BatchSize, int PollMilliseconds,
+    string? Redis = null, int ProviderTps = 0);
 
 public static class DispatchSchedulingHosting
 {
@@ -19,7 +20,13 @@ public static class DispatchSchedulingHosting
             section.GetValue<long>("CustomerId"), section.GetValue<Guid>("OwnerId"), section.GetValue<long>("Epoch"),
             section.GetValue<long>("ProviderAccountId"), section["ProviderAccount"] ?? "",
             Uri.TryCreate(section["Endpoint"], UriKind.Absolute, out var endpoint) ? endpoint : throw new InvalidOperationException("Dispatch endpoint is required."),
-            section["Token"] ?? "", section.GetValue<int>("BatchSize"), section.GetValue<int>("PollMilliseconds"));
+            section["Token"] ?? "", section.GetValue<int>("BatchSize"), section.GetValue<int>("PollMilliseconds"),
+            section["Redis"], section.GetValue<int>("ProviderTps"));
+        if (options.Redis != null || options.ProviderTps != 0)
+        {
+            if (string.IsNullOrWhiteSpace(options.Redis) || options.ProviderTps is < 1 or > 100000)
+                throw new InvalidOperationException("Dispatch Redis and ProviderTps (1–100000) must be configured together.");
+        }
         if (options.CustomerId <= 0 || options.OwnerId == Guid.Empty || options.Epoch <= 0 || options.ProviderAccountId <= 0
             || string.IsNullOrWhiteSpace(options.ProviderAccount) || options.ProviderAccount.Length > 128
             || options.BatchSize is < 1 or > 100 || options.PollMilliseconds is < 100 or > 60_000)
@@ -37,6 +44,8 @@ internal sealed class DispatchSchedulingWorker(DispatchSchedulingOptions options
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var schedule = new SqlPartScheduler(options.Sql);
+        using var queue = options.Redis is null ? null : new RedisReadyQueue(options.Redis,
+            options.CustomerId, options.OwnerId, options.Epoch, options.ProviderAccountId, options.ProviderTps);
         var store = new SqlSubmitResultStore(options.Sql);
         using var provider = new IisSimulatorSubmitter(options.Endpoint, options.Token, options.ProviderAccountId);
         var processor = new SubmitResultProcessor(store, provider);
@@ -46,9 +55,12 @@ internal sealed class DispatchSchedulingWorker(DispatchSchedulingOptions options
             {
                 var due = await schedule.ReadDueAsync(options.CustomerId, options.OwnerId, options.Epoch,
                     options.BatchSize, stoppingToken);
-                foreach (var partId in due)
+                if (queue != null) await queue.RebuildAsync(due, stoppingToken);
+                for (var index = 0; index < due.Count; index++)
                 {
                     stoppingToken.ThrowIfCancellationRequested();
+                    var candidate = queue == null ? due[index] : await queue.TakeAsync(stoppingToken);
+                    if (candidate is not long partId || !due.Contains(partId)) break;
                     var attempt = new SendAttempt(Guid.NewGuid(), partId, options.ProviderAccountId, options.Epoch);
                     try
                     {
@@ -61,6 +73,10 @@ internal sealed class DispatchSchedulingWorker(DispatchSchedulingOptions options
                         logger.LogInformation("Dispatch candidate {PartId} became ineligible ({Number}).", partId, error.Number);
                     }
                 }
+            }
+            catch (Exception error) when (error is StackExchange.Redis.RedisException or TimeoutException)
+            {
+                logger.LogWarning("Dispatch queue unavailable. Waiting for the next SQL rebuild.");
             }
             catch (SqlException error)
             {
