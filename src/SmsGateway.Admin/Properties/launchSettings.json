@@ -1,0 +1,15 @@
+{
+  "profiles": {
+    "Development": {
+      "commandName": "Project",
+      "launchBrowser": true,
+      "launchUrl": "refund-rules",
+      "applicationUrl": "https://localhost:7212",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "DOTNET_ENVIRONMENT": "Development",
+        "RefundRules__ApiBaseUrl": "https://localhost:7211"
+      }
+    }
+  }
+}

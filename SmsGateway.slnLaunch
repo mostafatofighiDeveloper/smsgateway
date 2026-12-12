@@ -1,0 +1,15 @@
+[
+  {
+    "Name": "API + Admin (Development)",
+    "Projects": [
+      {
+        "Path": "src\\SmsGateway.Api\\SmsGateway.Api.csproj",
+        "Action": "Start"
+      },
+      {
+        "Path": "src\\SmsGateway.Admin\\SmsGateway.Admin.csproj",
+        "Action": "Start"
+      }
+    ]
+  }
+]
