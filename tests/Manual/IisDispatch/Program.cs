@@ -13,13 +13,17 @@ using SmsGateway.Domain;
 using SmsGateway.Infrastructure;
 
 var hostedLoad = args.Length==10 && args[0]=="--hosted-load";
-var labParts = args is ["--lab-single"] ? 1 : args is ["--lab-multipart"] ? 3 : 0;
+var labHosted = args is ["--lab-hosted-single"] or ["--lab-hosted-multipart"];
+var labParts = args is ["--lab-single"] or ["--lab-hosted-single"] ? 1
+    : args is ["--lab-multipart"] or ["--lab-hosted-multipart"] ? 3 : 0;
 var full = args is ["--full"] || labParts != 0;
 var routing = args is ["--routing", _];
 if (!hostedLoad && !full && !routing && args.Length != 0) throw new ArgumentException("Expected --full or no arguments.");
 var connectionString = Required("TX02_SQL_CONNECTION");
 if (!new SqlConnectionStringBuilder(connectionString).InitialCatalog.Equals("SmsGatewayDB", StringComparison.OrdinalIgnoreCase))
     throw new InvalidOperationException("Use the development SmsGatewayDB.");
+if (labHosted && !new SqlConnectionStringBuilder(connectionString).DataSource.Equals(@".\MainServer", StringComparison.OrdinalIgnoreCase))
+    throw new InvalidOperationException("The hosted lab requires local SQL.");
 var manifest = Environment.GetEnvironmentVariable("IIS_SIM_PROFILES")
     ?? @"D:\SmsGateway\ProviderSimulator\operator\profiles.json";
 var profiles = JsonSerializer.Deserialize<Profile[]>(labParts != 0
@@ -79,8 +83,10 @@ try
         return;
     }
     var owner = Guid.NewGuid();
-    var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token, labParts: labParts) : null;
+    var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token, labParts: labParts,
+        hostedSimulator: labHosted ? profiles[0] : null) : null;
     var parts = cycle == null ? await SeedAsync(observation, owner, token) : await cycle.AdmitAndPublishAsync();
+    if (labHosted) return;
     var store = new SqlSubmitResultStore(connectionString);
     using var checkHttp = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
     await using var ingress = await QuorumDlrIngress.OpenAsync(broker, queue, token);

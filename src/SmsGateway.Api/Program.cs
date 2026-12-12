@@ -12,12 +12,7 @@ builder.Services.AddTx14Materializer(builder.Configuration);
 builder.Services.AddTx14ByteMonitor(builder.Configuration);
 builder.Services.AddDlrProcessing(builder.Configuration);
 builder.Services.AddDispatchScheduling(builder.Configuration);
-if (builder.Configuration.GetValue<bool>("Settlement:Enabled"))
-{
-    builder.Services.AddSingleton(new SqlSettlementPump(builder.Configuration.GetConnectionString("SmsGateway")
-        ?? throw new InvalidOperationException("The settlement SQL connection is required.")));
-    builder.Services.AddHostedService<SettlementWorker>();
-}
+builder.Services.AddSettlement(builder.Configuration);
 var app = builder.Build();
 app.MapDlrSimulator();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));

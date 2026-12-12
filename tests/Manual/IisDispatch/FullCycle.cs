@@ -17,7 +17,8 @@ using SmsGateway.Infrastructure;
 using StackExchange.Redis;
 
 internal sealed class FullCycle(string connection, SqlConnection db, Guid owner, string user,
-    string password, CancellationToken token, Guid? publisherScope = null, int labParts = 0)
+    string password, CancellationToken token, Guid? publisherScope = null, int labParts = 0,
+    Profile? hostedSimulator = null)
 {
     private readonly Guid scope = publisherScope ?? Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
     public long Customer => customer;
@@ -64,6 +65,11 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         seed.Parameters.AddWithValue("@scope", scope);
         seed.Parameters.AddWithValue("@clientScope", labParts == 0 ? "cycle" : "test-lab");
         customer = (long)(await seed.ExecuteScalarAsync(token))!;
+        if (hostedSimulator is not null)
+        {
+            await RunHostedLabAsync(hostedSimulator);
+            return [];
+        }
         await AdmitAsync();
         await using var read = Query("""
             SELECT p.Id FROM messaging.Parts p JOIN messaging.Messages m ON m.Id=p.MessageId
@@ -158,7 +164,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         await api.StopAsync(token);
     }
 
-    private async Task WithPanelAsync(Func<HttpClient, Dictionary<string,string>, Task> action)
+    private async Task WithPanelAsync(Func<HttpClient, Dictionary<string,string>, Task> action, Profile? simulator = null)
     {
         var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
@@ -174,6 +180,24 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             ["DispatchScheduling:Enabled"] = "true", ["DispatchScheduling:CustomerId"] = customer.ToString(),
             ["DispatchScheduling:Endpoint"] = "http://127.0.0.1:5221/submit"
         });
+        if (simulator is not null)
+        {
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DispatchScheduling:OwnerId"] = owner.ToString(), ["DispatchScheduling:Epoch"] = "1",
+                ["DispatchScheduling:ProviderAccountId"] = customer.ToString(),
+                ["DispatchScheduling:ProviderAccount"] = simulator.Name, ["DispatchScheduling:Token"] = simulator.SubmitToken,
+                ["DispatchScheduling:BatchSize"] = "3", ["DispatchScheduling:PollMilliseconds"] = "250",
+                ["DispatchScheduling:Redis"] = Redis, ["DispatchScheduling:ProviderTps"] = "2",
+                ["Settlement:Enabled"] = "true", ["Settlement:CustomerId"] = customer.ToString(),
+                ["Tx02:Enabled"] = "true", ["Tx02:Host"] = "127.0.0.1", ["Tx02:Port"] = "15552",
+                ["Tx02:UseLoopbackAddressResolver"] = "true", ["Tx02:User"] = user, ["Tx02:Password"] = password,
+                ["Tx02:VirtualHost"] = "/", ["Tx02:ProducerName"] = producer
+            });
+            builder.Services.AddTx02Relay(builder.Configuration);
+            builder.Services.AddDispatchScheduling(builder.Configuration);
+            builder.Services.AddSettlement(builder.Configuration);
+        }
         await using var api = builder.Build();
         api.MapTestLabMessages();
         await api.StartAsync(token);
@@ -196,7 +220,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         return await response.Content.ReadFromJsonAsync<JsonElement>(token);
     }
 
-    private async Task PublishAsync(bool injectCut)
+    private async Task<StreamSystemConfig> PrepareStreamAsync()
     {
         var endpoint = new IPEndPoint(IPAddress.Loopback, 15552);
         var config = new StreamSystemConfig { Endpoints = [endpoint], UserName = user, Password = password,
@@ -218,6 +242,13 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             finally { await writer.Close(); }
         }
         finally { await system.Close(); }
+        return config;
+    }
+
+    private async Task PublishAsync(bool injectCut)
+    {
+        var endpoint = new IPEndPoint(IPAddress.Loopback, 15552);
+        var config = await PrepareStreamAsync();
 
         var pending = new SqlPendingOutbox(connection, producer);
         var store = new SqlPublicationStore(connection);
@@ -240,6 +271,89 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         var pump = new OutboxPump(pending, Publisher(config));
         Require(await pump.RunOnceAsync(2, token) == 1 && await pump.RunOnceAsync(2, token) == 0, "Relay replay failed.");
         Console.WriteLine($"event={id} RabbitMQ confirmed (cut={injectCut})");
+    }
+
+    private async Task RunHostedLabAsync(Profile simulator)
+    {
+        Require(simulator.Port == 5221 && simulator.GatewayPort == 5224, "Unexpected hosted fixture endpoint.");
+        await PrepareStreamAsync();
+        await using (var enable = Query("INSERT customer.AutomaticSettlementPolicies VALUES (1000000000 + @c);"))
+            await enable.ExecuteNonQueryAsync(token);
+        try { await ExerciseHostedLabAsync(simulator); }
+        finally
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await using var cleanup = Query("DELETE customer.AutomaticSettlementPolicies WHERE PolicyVersionId=1000000000 + @c;");
+            await cleanup.ExecuteNonQueryAsync(timeout.Token);
+        }
+    }
+
+    private async Task ExerciseHostedLabAsync(Profile simulator)
+    {
+        await WithPanelAsync(async (http, form) =>
+        {
+            form["payload"] = JsonSerializer.Serialize(new { key = Guid.NewGuid(), text = new string('A', labParts == 1 ? 12 : 330) });
+            var admitted = await PanelPostAsync(http, "submit", form);
+            submission = admitted.GetProperty("submissionId").GetInt64();
+            Require(!admitted.GetProperty("isReplay").GetBoolean() && admitted.GetProperty("parts").GetInt32() == labParts,
+                "Unexpected hosted admission.");
+            var replay = await PanelPostAsync(http, "submit", form);
+            Require(replay.GetProperty("isReplay").GetBoolean() && replay.GetProperty("submissionId").GetInt64() == submission,
+                "Hosted replay changed identity.");
+
+            var deadline = DateTime.UtcNow.AddSeconds(55);
+            JsonElement trace;
+            while (true)
+            {
+                trace = await PanelPostAsync(http, $"{submission}/trace", form);
+                var parts = trace.GetProperty("parts").EnumerateArray().ToArray();
+                if (parts.Length == labParts && parts.All(p => p.TryGetProperty("capturedMinor", out _)
+                    && p.TryGetProperty("receiptId", out _))) break;
+                Require(DateTime.UtcNow < deadline, $"Hosted workers did not finish: {trace}");
+                await Task.Delay(750, token);
+            }
+            Require(trace.GetProperty("reservedMinor").GetInt32() == 10 * labParts
+                && trace.TryGetProperty("publishedAtUtc", out _), "Missing admission or publication evidence.");
+            foreach (var part in trace.GetProperty("parts").EnumerateArray())
+            {
+                var attempts = part.GetProperty("attempts");
+                Require(attempts.GetArrayLength() == 1 && attempts[0].GetProperty("submitOutcome").GetString() == "Accepted"
+                    && attempts[0].GetProperty("provider").GetString() == simulator.Name
+                    && part.GetProperty("delivery").GetString() == "Delivered"
+                    && part.GetProperty("capturedMinor").GetInt32() == 10
+                    && (!part.TryGetProperty("refunds", out var refunds) || refunds.GetArrayLength() == 0),
+                    "Unexpected hosted part evidence.");
+            }
+            await using var verify = Query("""
+                SELECT COUNT(*) FROM integration.PublicationConfirmations c
+                JOIN integration.OutboxEvents o ON o.EventId=c.EventId AND o.PublishedAt=c.ConfirmedAt
+                WHERE o.SubmissionId=@s;
+                SELECT COUNT(*) FROM customer.AdmissionCapturePostings c
+                JOIN customer.SettlementJobs j ON j.EvidenceId=c.EvidenceId AND j.CompletedAt IS NOT NULL
+                WHERE c.SubmissionId=@s AND c.OperationId=c.EvidenceId;
+                SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId=@c;
+                """);
+            for (var retry = 0; ; retry++)
+            {
+                await using var rows = await verify.ExecuteReaderAsync(token);
+                Require(await rows.ReadAsync(token) && rows.GetInt32(0) == 1, "Missing matching broker confirmation.");
+                await rows.NextResultAsync(token);
+                await rows.ReadAsync(token);
+                if (rows.GetInt32(0) == labParts)
+                {
+                    await rows.NextResultAsync(token);
+                    Require(await rows.ReadAsync(token) && rows.GetInt64(0) == 1000 - 10 * labParts, "Unexpected available balance.");
+                    break;
+                }
+                Require(retry < 20, "Settlement jobs were not completed.");
+                await rows.CloseAsync();
+                await Task.Delay(250, token);
+            }
+            using var stats = await http.GetAsync($"http://127.0.0.1:{simulator.Port}/stats", token);
+            var counts = await stats.Content.ReadFromJsonAsync<JsonElement>(token);
+            Require(counts.GetProperty("received").GetInt64() == labParts, "Unexpected simulator submission count.");
+            Console.WriteLine($"TEST_LAB_HOSTED_PASS submission={submission} parts={labParts} captured={labParts * 10} available={1000 - labParts * 10}");
+        }, simulator);
     }
 
     private async Task RedisCommandAsync(string action)

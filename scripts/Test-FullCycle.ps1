@@ -1,7 +1,8 @@
 #requires -Version 7.4
-param([switch]$Routing, [switch]$HostedLoad, [ValidateSet(0,1,3)][int]$TestLabParts = 0)
+param([switch]$Routing, [switch]$HostedLoad, [ValidateSet(0,1,3)][int]$TestLabParts = 0, [switch]$TestLabHosted)
 $ErrorActionPreference = 'Stop'
 if ($TestLabParts -and ($Routing -or $HostedLoad)) { throw 'Select only one test mode.' }
+if ($TestLabHosted -and !$TestLabParts) { throw 'Select -TestLabParts 1 or 3 for the hosted test.' }
 $repo = Split-Path $PSScriptRoot -Parent
 $project = Join-Path $repo 'tests/Manual/IisDispatch'
 dotnet build $project -c Release -v:q
@@ -110,7 +111,9 @@ try {
       }
     }
     if ($TestLabParts) {
-        $mode = if ($TestLabParts -eq 1) { '--lab-single' } else { '--lab-multipart' }
+        $prefix = if ($TestLabHosted) { '--lab-hosted' } else { '--lab' }
+        $suffix = if ($TestLabParts -eq 1) { 'single' } else { 'multipart' }
+        $mode = "$prefix-$suffix"
         dotnet run --project $project -c Release --no-build -- $mode
     } elseif ($HostedLoad) {
         $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($env:TX02_RABBIT_USER):$($env:TX02_RABBIT_PASSWORD)"))

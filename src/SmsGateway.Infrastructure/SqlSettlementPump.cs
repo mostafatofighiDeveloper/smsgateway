@@ -3,7 +3,7 @@ using Microsoft.Data.SqlClient;
 
 namespace SmsGateway.Infrastructure;
 
-public sealed class SqlSettlementPump(string connectionString)
+public sealed class SqlSettlementPump(string connectionString, long? customerScope = null)
 {
     public async Task<bool> RunOnceAsync(CancellationToken token)
     {
@@ -20,9 +20,11 @@ public sealed class SqlSettlementPump(string connectionString)
             JOIN messaging.AdmissionReservations h ON h.SubmissionId = s.Id
             JOIN customer.AutomaticSettlementPolicies enabled ON enabled.PolicyVersionId = h.PolicyVersionId
             WHERE j.CompletedAt IS NULL AND j.NextAttemptAt <= SYSUTCDATETIME()
+                AND (@scope IS NULL OR s.CustomerId = @scope)
             ORDER BY j.NextAttemptAt, j.EvidenceId;
             """, connection);
         Guid evidence;
+        pick.Parameters.Add("@scope", SqlDbType.BigInt).Value = (object?)customerScope ?? DBNull.Value;
         long part, customer;
         await using (var row = await pick.ExecuteReaderAsync(token))
         {

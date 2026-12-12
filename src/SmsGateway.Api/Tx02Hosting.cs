@@ -27,6 +27,12 @@ public static class Tx02Hosting
             Password = Required(settings, "Password"),
             VirtualHost = Required(settings, "VirtualHost")
         };
+        if (settings.GetValue<bool>("UseLoopbackAddressResolver"))
+        {
+            if (!IPAddress.TryParse(host, out var address) || !IPAddress.IsLoopback(address))
+                throw new InvalidOperationException("The loopback resolver requires a numeric loopback broker address.");
+            broker = broker with { AddressResolver = new AddressResolver(new IPEndPoint(address, port)) };
+        }
         var store = new SqlPublicationStore(connection);
         var journal = new RabbitConfirmedJournal(producer, broker, new SqlPublishingIdStore(connection),
             new SqlStreamPublisherAuthorityStore(connection), new SqlStreamRelayBudget(connection));

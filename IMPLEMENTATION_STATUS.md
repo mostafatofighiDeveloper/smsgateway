@@ -312,3 +312,15 @@ Verification: `dotnet build SmsGateway.sln -c Release -v:minimal` — موفق،
 تکرار تک‌قسمتی روی پذیرش ۲۰۰۱۸، برداشت ۱۰ واحد و پاسخ‌های ۴۲۲ برای چهار قسمت و ۴۰۴ برای شناسهٔ ناموجود را نیز تأیید کرد. `dotnet build SmsGateway.sln -c Release -v:q` بدون خطا و هشدار، `dotnet test SmsGateway.sln -c Release --no-build -v:q` با ۲۴ تست موفق و `pwsh -NoProfile -File scripts/Test-Architecture.ps1` موفق بودند.
 
 در این آزمون مسیر HTTP واقعی Admin و API، SQL توسعه و RabbitMQ/Redis موقت و شبیه‌سازهای جدا روی loopback استفاده شدند. Runner فراخوانی انتشار، زمان‌بندی و تسویه را با سرویس‌های موجود مرحله‌بندی کرد. اجرای یکپارچه با تنظیم HostedService از خود پنل هنوز آزموده نشده است. هیچ پیامک واقعی ارسال نشد و هیچ صف یا سایت عملیاتی دست‌کاری نشد.
+## چرخهٔ Test Lab با HostedService
+
+فرمان‌های `pwsh -NoProfile -File scripts/Test-FullCycle.ps1 -TestLabParts 1 -TestLabHosted` و `pwsh -NoProfile -File scripts/Test-FullCycle.ps1 -TestLabParts 3 -TestLabHosted` موفق بودند. درخواست از فرم Admin با antiforgery و توکن موقت وارد Central API شد. TX02 در HostedService انتشار را تأیید کرد، HostedService زمان‌بندی با Redis از SQL قسمت‌های آماده را برداشت، پردازشگر DLR رسید را از Quorum ذخیره کرد و HostedService تسویه برداشت را انجام داد. Runner فقط پیش‌نیازهای مصنوعی را ساخت و نتایج را خواند.
+
+| شناسهٔ پذیرش | قسمت | تأیید انتشار | پاسخ شبیه‌ساز و DLR | برداشت و ماندهٔ مصنوعی |
+|---|---:|---:|---|---|
+| ۲۰۰۱۹ | ۱ | ۱ | ۱ پذیرش، ۱ تحویل | ۱۰، مانده ۹۹۰ |
+| ۲۰۰۲۰ | ۳ | ۱ | ۳ پذیرش، ۳ تحویل | ۳۰، مانده ۹۷۰ |
+
+بازپخش پذیرش همان شناسه را برگرداند. برای هر قسمت یک تلاش و یک برداشت مرتبط با نتیجهٔ ارسال ثبت شد و job تسویه تکمیل شد. شمار درخواست‌های شبیه‌ساز با تعداد قسمت‌ها برابر بود. صف Quorum، Stream و Redis موقت بودند. SQL همان دیتابیس توسعه با مشتری و سیاست مصنوعی اختصاصی بود. سیاست موقت تسویه پاک شد و شواهد مصنوعی باقی ماندند. هیچ پیامک واقعی ارسال نشد و هیچ صف یا سایت عملیاتی دست‌کاری نشد.
+
+این اجرا مسیر تحویل موفق با یک Simulator و برداشت خودکار بر اساس پذیرش ارائه‌دهنده را پوشش داد. بازپرداخت و خرابی در این حالت اجرا نشدند. `dotnet build SmsGateway.sln -c Release -v:q` بدون خطا و هشدار، `dotnet test SmsGateway.sln -c Release --no-build -v:q` با ۲۴ تست موفق و `pwsh -NoProfile -File scripts/Test-Architecture.ps1` موفق بودند.
