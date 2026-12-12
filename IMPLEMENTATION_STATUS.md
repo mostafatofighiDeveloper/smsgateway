@@ -296,3 +296,10 @@ Verification: `dotnet build SmsGateway.sln -c Release -v:minimal` — موفق،
 پنل Admin ایجاد، ویرایش، Clone و کنترل Start/Stop/Drain/Disable/Enable را از Central API انجام می‌دهد. SQL هر تغییر را با شماره نسخه، زمان و شناسهٔ اپراتور نگه می‌دارد. اعلام نتیجهٔ runtime به تطبیق نسخه و وضعیت مشاهده‌شده وابسته است. پس از راه‌اندازی مجدد میزبان، آخرین نسخه باید دوباره اعمال شود.
 
 مایگریشن `20261212004000_TestLabSimulatorVersions` روی `SmsGatewayDB` محلی اعمال شد. آزمون `pwsh -NoProfile -File scripts/Test-TestLabSimulators.ps1` مسیر Admin تا API و SQL و دو میزبان HTTP ایزوله را با TPS برابر ۷ و ۱۹ تأیید کرد. ورودی غیرمحلی با ۴۰۰ و نسخهٔ قدیمی و Start هنگام Disable با ۴۰۹ رد شدند. سه IIS موجود از طریق API مشاهده شدند و شمارندهٔ دریافت ثابت ماند. هیچ پیامی پذیرفته یا ارسال نشد و هیچ صف عملیاتی مصرف یا حذف نشد. کنترل خود IISها تا انتشار نسخهٔ تازه باز است. Drain فقط با صف خالی در اجرای محیطی بررسی شد. ارسال آزمایشی از پنل، Message Trace و معیارهای پذیرش باقی‌مانده همچنان باز هستند.
+## انتشار و آزمون فرمان‌ها روی IIS
+
+`pwsh -NoProfile -File scripts/Update-IisTestLabSimulators.ps1` باینری را روی سه سایت موجود منتشر کرد. هش `appsettings.json` هر سایت ثابت ماند و `web.config` دست‌نخورده بود. گزینهٔ کنترل با فایل تنظیمات جداگانه فعال شد.
+
+`dotnet build SmsGateway.sln -c Release -v:q` با صفر خطا و هشدار موفق شد. `pwsh -NoProfile -File scripts/Test-TestLabSimulators.ps1 -FirstPort 5205 -ManageIis -TestBusyDrain` روی هر سه سایت Start، Stop، Drain، Disable و Enable را از مسیر HTTP پنل و Central API آزمود. سایت‌های ۵۱۹۱، ۵۱۹۲ و ۵۱۹۳ به ترتیب با TPS برابر ۱۲، ۸ و ۴ در پایان Running بودند. شمارندهٔ دریافت روی هر سه ثابت ماند.
+
+در فرایند ایزوله روی پورت ۵۲۰۵ یک درخواست مصنوعی بدون گیرنده یا متن ثبت شد. Drain ابتدا با remaining=1 مشاهده شد. بازپخش همان درخواست پاسخ ۲۰۲ با همان شناسه داد و درخواست جدید با ۵۰۳ رد شد. مقصد callback ایزوله تحویل را تأیید نکرد و شمارندهٔ failed یک واحد بالا رفت. پس از پایان آن تلاش، remaining=0 و وضعیت Stopped شد. این آزمون موفقیت تحویل DLR را نمی‌سنجد. هیچ پیامک واقعی ارسال نشد و هیچ صف عملیاتی مصرف یا حذف نشد.
