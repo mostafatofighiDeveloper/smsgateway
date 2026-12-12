@@ -172,6 +172,13 @@ internal static class TestLabSmppEndpoint
     {
         if (!Authorized(context, config)) return Results.NotFound();
         if (request.ExpectedVersion <= 0) return Results.BadRequest(new { error = "نسخهٔ مورد انتظار نامعتبر است." });
+        var bindMode = request.BindMode?.Trim().ToLowerInvariant() switch
+        {
+            null or "" or "receiver" => "receiver",
+            "transceiver" => "transceiver",
+            _ => null
+        };
+        if (bindMode is null) return Results.BadRequest(new { error = "Bind mode must be receiver or transceiver." });
         var store = Store(config);
         if (store is null) return Results.StatusCode(503);
         var channel = await store.GetAsync(id, token);
@@ -201,9 +208,9 @@ internal static class TestLabSmppEndpoint
             if (pending == 0) return Results.Conflict(new { error = "برای این Run پیام پذیرفته‌شدهٔ منتظر DLR وجود ندارد." });
             await row.DisposeAsync();
 
-            var started = manager.StartDlrDrain(channel, runId);
+            var started = manager.StartDlrDrain(channel, runId, bindMode);
             return Results.Accepted($"/api/v1/internal/test-lab/smpp/runs/{started:D}",
-                new { runId = started, state = "STARTING", receiveOnly = true, pendingDlr = pending });
+                new { runId = started, state = "STARTING", receiveOnly = true, bindMode, pendingDlr = pending });
         }
         catch (InvalidOperationException)
         { return Results.Conflict(new { error = "اجرای دیگری در Test Lab فعال است." }); }
@@ -224,6 +231,8 @@ internal static class TestLabSmppEndpoint
             await db.OpenAsync(token);
             await using var command = new SqlCommand("""
                 SELECT r.Expected,r.TargetTps,r.ChannelId,r.ChannelVersion,r.DlrQueueName,r.DlrReceived,r.DlrStored,r.DlrLastPolledAt,
+                  r.DlrBindMode,r.DlrBindResponseCommand,r.DlrBindStatus,r.DlrEnquireSent,r.DlrEnquireResponses,
+                  r.DlrDrainDurationMs,r.DlrDrainEndReason,
                   (SELECT COUNT(*) FROM operations.SmppPilotMessages m WHERE m.RunId=r.RunId),
                   (SELECT COUNT(*) FROM operations.SmppPilotMessages m WHERE m.RunId=r.RunId AND m.JournalConfirmedAt IS NOT NULL),
                   (SELECT COUNT(*) FROM operations.SmppPilotMessages m WHERE m.RunId=r.RunId AND m.SubmitStatus=0),
@@ -252,8 +261,15 @@ internal static class TestLabSmppEndpoint
                 dlrReceived = row.IsDBNull(5) ? 0 : row.GetInt32(5),
                 dlrStored = row.IsDBNull(6) ? 0 : row.GetInt32(6),
                 lastDlrPollAtUtc = row.IsDBNull(7) ? (DateTime?)null : row.GetDateTime(7),
-                admitted = row.GetInt32(8), streamConfirmed = row.GetInt32(9), accepted = row.GetInt32(10),
-                rejected = row.GetInt32(11), receipts = row.GetInt32(12), delivered = row.GetInt32(13), pendingDlr = row.GetInt32(14)
+                dlrBindMode = row.IsDBNull(8) ? null : row.GetString(8),
+                dlrBindResponseCommand = row.IsDBNull(9) ? (long?)null : row.GetInt64(9),
+                dlrBindStatus = row.IsDBNull(10) ? (long?)null : row.GetInt64(10),
+                dlrEnquireSent = row.IsDBNull(11) ? 0 : row.GetInt32(11),
+                dlrEnquireResponses = row.IsDBNull(12) ? 0 : row.GetInt32(12),
+                dlrDrainDurationMs = row.IsDBNull(13) ? (long?)null : row.GetInt64(13),
+                dlrDrainEndReason = row.IsDBNull(14) ? null : row.GetString(14),
+                admitted = row.GetInt32(15), streamConfirmed = row.GetInt32(16), accepted = row.GetInt32(17),
+                rejected = row.GetInt32(18), receipts = row.GetInt32(19), delivered = row.GetInt32(20), pendingDlr = row.GetInt32(21)
             });
         }
         catch (SqlException)
@@ -344,5 +360,5 @@ internal static class TestLabSmppEndpoint
     private sealed record SmppChannelInput(string Name, string Host, int Port, string SystemId, string Password, int Tps);
     private sealed record SmppChannelUpdate(int ExpectedVersion, SmppChannelInput Input);
     private sealed record SmppChannelClone(int ExpectedVersion, string Name);
-    private sealed record SmppChannelCommand(int ExpectedVersion);
+    private sealed record SmppChannelCommand(int ExpectedVersion, string? BindMode = null);
 }

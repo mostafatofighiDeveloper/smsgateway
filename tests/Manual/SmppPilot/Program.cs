@@ -88,6 +88,9 @@ var providerAccount = "smpp-simulator-192-168-6-42-8084";
 var messageText = Environment.GetEnvironmentVariable("SMPP_PILOT_TEXT") ?? "SYNTHETIC TEST";
 if (messageText.Length is < 1 or > 120 || messageText.Any(c => c is < ' ' or > '~'))
     throw new InvalidOperationException("Pilot text must contain 1-120 printable ASCII characters.");
+var drainBindMode = Environment.GetEnvironmentVariable("SMPP_PILOT_BIND_MODE") ?? "transceiver";
+if (drainBindMode is not ("receiver" or "transceiver"))
+    throw new InvalidOperationException("SMPP_PILOT_BIND_MODE must be receiver or transceiver.");
 Guid? channelId = Guid.TryParse(Environment.GetEnvironmentVariable("SMPP_PILOT_CHANNEL_ID"), out var parsedChannel) ? parsedChannel : null;
 int? channelVersion = int.TryParse(Environment.GetEnvironmentVariable("SMPP_PILOT_CHANNEL_VERSION"), out var parsedVersion) ? parsedVersion : null;
 var (storedStream, storedCount, storedTps) = drainMode ? await PilotSql.ReadRunAsync(connection, run) : ("", count, targetTps);
@@ -99,11 +102,14 @@ if (drainMode)
 {
     await sql.EnsureDrainSchemaAsync();
     var pending = await sql.ReadAcceptedWithoutDlrAsync();
+    var providerIds = await sql.ReadProviderMessageIdsAsync();
     Console.WriteLine($"PILOT_DLR_DRAIN_START run={run:N} pendingAccepted={pending} targetTps={storedTps}");
-    var drain = await DrainDlrAsync(pending);
-    await sql.RecordDlrDrainAsync(drain.QueueName, drain.Received, drain.Stored);
+    var drain = await DrainDlrAsync(pending, drainBindMode, providerIds.Accepted, providerIds.Pending);
+    await sql.RecordDlrDrainAsync(drain.QueueName, drain.Received, drain.Stored, drain.BindMode,
+        drain.BindResponseCommand, drain.BindStatus, drain.EnquireSent, drain.EnquireResponses,
+        drain.DurationMs, drain.EndReason);
     await sql.FinishAsync();
-    Console.WriteLine($"PILOT_DLR_DRAIN_RESULT run={run:N} received={drain.Received} stored={drain.Stored} uniquePendingAfter={await sql.ReadAcceptedWithoutDlrAsync()} queue={drain.QueueName}");
+    Console.WriteLine($"PILOT_DLR_DRAIN_RESULT run={run:N} bindMode={drain.BindMode} bindResponseCommand={FormatCommand(drain.BindResponseCommand)} bindStatus={FormatStatus(drain.BindStatus)} enquireSent={drain.EnquireSent} enquireResponses={drain.EnquireResponses} received={drain.Received} stored={drain.Stored} uniquePendingAfter={await sql.ReadAcceptedWithoutDlrAsync()} durationMs={drain.DurationMs} endReason={drain.EndReason} queue={drain.QueueName}");
     return;
 }
 await sql.InitializeAsync(recipients);
@@ -114,7 +120,8 @@ Console.WriteLine($"PILOT_STREAM_CONFIRMED run={run:N} count={count}");
 await sql.MarkIntentsAsync();
 var submitted = await SendAsync();
 await sql.RecordResultsAsync(submitted.Results);
-await sql.RecordDlrDrainAsync(submitted.QueueName, submitted.DlrReceived, submitted.DlrStored);
+    await sql.RecordDlrDrainAsync(submitted.QueueName, submitted.DlrReceived, submitted.DlrStored,
+        "transceiver", 0x80000009, 0, 0, 0, (long)submitted.Elapsed.TotalMilliseconds, "submit_complete");
 Console.WriteLine($"PILOT_SUBMIT_RESULTS run={run:N} accepted={submitted.Results.Count(r => r.Status == 0)} rejected={submitted.Results.Count(r => r.Status != 0)} unknown={count - submitted.Results.Count} elapsedMs={submitted.Elapsed.TotalMilliseconds:F0} measuredTps={submitted.Results.Count / submitted.Elapsed.TotalSeconds:F1} dlrReceived={submitted.DlrReceived} dlrStored={submitted.DlrStored}");
 await sql.FinishAsync();
 
@@ -126,67 +133,118 @@ string[] ReadRecipients(int requested)
     return XlsxMobileNumberReader.ReadFirst(workbook, requested).ToArray();
 }
 
-async Task<(string QueueName, int Received, int Stored)> DrainDlrAsync(int pendingAccepted)
+async Task<(string QueueName, int Received, int Stored, string BindMode, uint? BindResponseCommand,
+    uint? BindStatus, int EnquireSent, int EnquireResponses, long DurationMs, string EndReason)>
+    DrainDlrAsync(int pendingAccepted, string bindMode, IReadOnlySet<string> acceptedProviderIds,
+        IReadOnlySet<string> pendingProviderIds)
 {
     var (broker, ingress, queueName) = await OpenDlrQueueAsync();
     await using var brokerScope = broker;
     await using var ingressScope = ingress;
+    var clock = Stopwatch.StartNew();
     var received = 0;
-    var correlatedIds = new HashSet<string>(StringComparer.Ordinal);
+    var stored = 0;
+    var enquireSent = 0;
+    var enquireResponses = 0;
+    uint? bindResponseCommand = null;
+    uint? bindStatus = null;
+    var correlatedPendingIds = new HashSet<string>(StringComparer.Ordinal);
+    var endReason = pendingAccepted > 0 ? "not_started" : "no_pending";
     if (pendingAccepted > 0)
     {
-        using var client = new TcpClient { NoDelay = true };
-        await client.ConnectAsync(simulatorAddress, simulatorPort).WaitAsync(TimeSpan.FromSeconds(5));
-        await using var network = client.GetStream();
-        await network.WriteAsync(Pdu.Bind(smppUser, smppPassword));
-        var bind = await Pdu.ReadAsync(network, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
-        if (bind.Command != 0x80000009 || bind.Status != 0 || bind.Sequence != 1)
-            throw new InvalidOperationException($"SMPP bind rejected: 0x{bind.Status:X8}.");
-
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        var started = DateTime.UtcNow;
-        var lastDelivery = DateTime.UtcNow;
-        uint enquireSequence = 0xFFFFFE00;
-        var next = Pdu.ReadAsync(network, stop.Token);
-        while (DateTime.UtcNow - started < TimeSpan.FromMinutes(10)
-            && DateTime.UtcNow - lastDelivery < TimeSpan.FromSeconds(60))
+        var bound = false;
+        try
         {
-            var winner = await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(5), stop.Token));
-            if (winner != next)
+            using var client = new TcpClient { NoDelay = true };
+            await client.ConnectAsync(simulatorAddress, simulatorPort).WaitAsync(TimeSpan.FromSeconds(5));
+            await using var network = client.GetStream();
+            var requestedCommand = bindMode == "receiver" ? 0x00000001u : 0x00000009u;
+            await network.WriteAsync(Pdu.Bind(smppUser, smppPassword, bindMode));
+            var bind = await Pdu.ReadAsync(network, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            bindResponseCommand = bind.Command;
+            bindStatus = bind.Status;
+            bound = bind.Sequence == 1 && bind.Command == (requestedCommand | 0x80000000) && bind.Status == 0;
+            endReason = bound ? "idle_timeout" : "bind_rejected";
+
+            if (bound)
             {
-                await network.WriteAsync(Pdu.Enquire(enquireSequence++), stop.Token);
-                continue;
+                using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+                var started = DateTime.UtcNow;
+                var lastDelivery = DateTime.UtcNow;
+                uint enquireSequence = 0xFFFFFE00;
+                var next = Pdu.ReadAsync(network, stop.Token);
+                while (DateTime.UtcNow - started < TimeSpan.FromMinutes(10)
+                    && DateTime.UtcNow - lastDelivery < TimeSpan.FromSeconds(60))
+                {
+                    var winner = await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(5), stop.Token));
+                    if (winner != next)
+                    {
+                        await network.WriteAsync(Pdu.Enquire(enquireSequence++), stop.Token);
+                        enquireSent++;
+                        continue;
+                    }
+                    var frame = await next;
+                    next = Pdu.ReadAsync(network, stop.Token);
+                    if (frame.Command == 0x00000005)
+                    {
+                        var decoded = Encoding.ASCII.GetString(frame.Body);
+                        var providerIdMatch = System.Text.RegularExpressions.Regex.Match(decoded, @"id:([^\s\0]+)");
+                        if (!providerIdMatch.Success || !acceptedProviderIds.Contains(providerIdMatch.Groups[1].Value))
+                        {
+                            endReason = "unmatched_provider_id";
+                            break;
+                        }
+                        var receiptId = CreateReceiptId(frame.Body);
+                        await ingress.AcceptAsync(new DlrReceipt(receiptId, providerAccount, frame.Body, DateTime.UtcNow), stop.Token);
+                        stored += await sql.StoreReceiptBatchAsync([frame.Body]);
+                        await network.WriteAsync(Pdu.AckDelivery(frame.Sequence), stop.Token);
+                        received++;
+                        lastDelivery = DateTime.UtcNow;
+                        var providerId = providerIdMatch.Groups[1].Value;
+                        if (pendingProviderIds.Contains(providerId)) correlatedPendingIds.Add(providerId);
+                        if (correlatedPendingIds.Count >= pendingAccepted)
+                        {
+                            endReason = "pending_ids_received";
+                            break;
+                        }
+                    }
+                    else if (frame.Command == 0x00000015)
+                        await network.WriteAsync(Pdu.EnquireResponse(frame.Sequence), stop.Token);
+                    else if (frame.Command == 0x80000015)
+                    {
+                        if (frame.Status == 0) enquireResponses++;
+                        else { endReason = "enquire_rejected"; break; }
+                    }
+                    else if (frame.Command == 0x00000006)
+                    {
+                        await network.WriteAsync(Pdu.UnbindResponse(frame.Sequence), stop.Token);
+                        endReason = "server_unbound";
+                        break;
+                    }
+                    else
+                    {
+                        endReason = $"unexpected_{frame.Command:X8}";
+                        break;
+                    }
+                }
+                if (endReason == "idle_timeout" && DateTime.UtcNow - started >= TimeSpan.FromMinutes(10))
+                    endReason = "absolute_timeout";
+                else if (endReason == "idle_timeout" && received > 0)
+                    endReason = "delivery_idle_timeout";
+                try { await network.WriteAsync(Pdu.Unbind(0xFFFFFDFF), CancellationToken.None); }
+                catch (Exception error) when (error is IOException or OperationCanceledException or TimeoutException) { }
             }
-            var frame = await next;
-            next = Pdu.ReadAsync(network, stop.Token);
-            if (frame.Command == 0x00000005)
-            {
-                var receiptId = CreateReceiptId(frame.Body);
-                await ingress.AcceptAsync(new DlrReceipt(receiptId, providerAccount, frame.Body, DateTime.UtcNow), stop.Token);
-                await network.WriteAsync(Pdu.AckDelivery(frame.Sequence), stop.Token);
-                received++;
-                lastDelivery = DateTime.UtcNow;
-                var decoded = Encoding.ASCII.GetString(frame.Body);
-                var providerId = System.Text.RegularExpressions.Regex.Match(decoded, @"id:([^\s\0]+)");
-                if (providerId.Success) correlatedIds.Add(providerId.Groups[1].Value);
-                if (correlatedIds.Count >= pendingAccepted) break;
-            }
-            else if (frame.Command == 0x00000015)
-                await network.WriteAsync(Pdu.EnquireResponse(frame.Sequence), stop.Token);
-            else if (frame.Command == 0x80000015) { }
-            else if (frame.Command == 0x00000006)
-            {
-                await network.WriteAsync(Pdu.UnbindResponse(frame.Sequence), stop.Token);
-                break;
-            }
-            else throw new InvalidDataException($"Unexpected SMPP command 0x{frame.Command:X8}.");
         }
-        try { await network.WriteAsync(Pdu.Unbind(0xFFFFFDFF), CancellationToken.None); }
-        catch (Exception error) when (error is IOException or OperationCanceledException or TimeoutException) { }
+        catch (Exception error) when (error is IOException or SocketException or OperationCanceledException
+            or TimeoutException or InvalidDataException or RabbitMQ.Client.Exceptions.RabbitMQClientException)
+        { endReason = "error_" + error.GetType().Name; }
+        finally { if (bound && endReason == "not_started") endReason = "session_ended"; }
     }
 
-    var stored = await PersistQueuedDlrsAsync(broker, queueName);
-    return (queueName, received, stored);
+    stored += await PersistQueuedDlrsAsync(broker, queueName);
+    clock.Stop();
+    return (queueName, received, stored, bindMode, bindResponseCommand, bindStatus,
+        enquireSent, enquireResponses, (long)clock.Elapsed.TotalMilliseconds, endReason);
 }
 
 async Task<(IConnection Broker, QuorumDlrIngress Ingress, string QueueName)> OpenDlrQueueAsync()
@@ -220,6 +278,9 @@ Guid CreateReceiptId(byte[] payload)
     payload.CopyTo(identity, 16);
     return new Guid(System.Security.Cryptography.SHA256.HashData(identity).AsSpan(0, 16));
 }
+
+string FormatCommand(uint? command) => command is { } value ? $"0x{value:X8}" : "none";
+string FormatStatus(uint? status) => status is { } value ? $"0x{value:X8}" : "none";
 
 async Task<int> PersistQueuedDlrsAsync(IConnection broker, string queueName)
 {
@@ -318,7 +379,7 @@ async Task<(List<SmppResult> Results, TimeSpan Elapsed, string QueueName, int Dl
     await client.ConnectAsync(simulatorAddress, simulatorPort).WaitAsync(TimeSpan.FromSeconds(5));
     await using var network = client.GetStream();
     var writerGate = new SemaphoreSlim(1, 1);
-    await WriteAsync(Pdu.Bind(smppUser, smppPassword), CancellationToken.None);
+    await WriteAsync(Pdu.Bind(smppUser, smppPassword, "transceiver"), CancellationToken.None);
     var bind = await Pdu.ReadAsync(network, CancellationToken.None);
     if (bind.Command != 0x80000009 || bind.Status != 0 || bind.Sequence != 1)
         throw new InvalidOperationException($"SMPP bind rejected: 0x{bind.Status:X8}.");
@@ -414,12 +475,18 @@ internal sealed record Frame(uint Command, uint Status, uint Sequence, byte[] Bo
 
 internal static class Pdu
 {
-    internal static byte[] Bind(string user, string password)
+    internal static byte[] Bind(string user, string password, string mode)
     {
         using var body = new MemoryStream();
         CString(body, user); CString(body, password); CString(body, "");
         body.WriteByte(0x34); body.WriteByte(0); body.WriteByte(0); CString(body, "");
-        return Pack(0x00000009, 1, body.ToArray());
+        var command = mode switch
+        {
+            "receiver" => 0x00000001u,
+            "transceiver" => 0x00000009u,
+            _ => throw new ArgumentOutOfRangeException(nameof(mode))
+        };
+        return Pack(command, 1, body.ToArray());
     }
 
     internal static byte[] Submit(uint sequence, Guid run, int ordinal, string recipient, string text)

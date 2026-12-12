@@ -27,10 +27,11 @@ internal sealed class SmppTestLabRunManager : IHostedService
     public Guid Start(SmppTestChannelRecord channel, string workbook, string text)
         => StartProcess(channel, workbook, text, null);
 
-    public Guid StartDlrDrain(SmppTestChannelRecord channel, Guid existingRunId)
-        => StartProcess(channel, null, null, existingRunId);
+    public Guid StartDlrDrain(SmppTestChannelRecord channel, Guid existingRunId, string bindMode)
+        => StartProcess(channel, null, null, existingRunId, bindMode);
 
-    private Guid StartProcess(SmppTestChannelRecord channel, string? workbook, string? text, Guid? drainRunId)
+    private Guid StartProcess(SmppTestChannelRecord channel, string? workbook, string? text, Guid? drainRunId,
+        string bindMode = "transceiver")
     {
         lock (gate)
         {
@@ -83,6 +84,7 @@ internal sealed class SmppTestLabRunManager : IHostedService
             start.Environment["SMPP_PILOT_HOST"] = channel.Host;
             start.Environment["SMPP_PILOT_PORT"] = channel.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
             start.Environment["SMPP_PILOT_TPS"] = channel.Tps.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            start.Environment["SMPP_PILOT_BIND_MODE"] = bindMode;
             if (text is not null) start.Environment["SMPP_PILOT_TEXT"] = text;
             start.Environment["SMPP_PILOT_CHANNEL_ID"] = channel.ChannelId.ToString("D");
             start.Environment["SMPP_PILOT_CHANNEL_VERSION"] = channel.Version.ToString(System.Globalization.CultureInfo.InvariantCulture);

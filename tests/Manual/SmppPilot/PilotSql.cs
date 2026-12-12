@@ -32,6 +32,26 @@ internal sealed class PilotSql(string connection, Guid run, string stream, int e
         return (int)(await command.ExecuteScalarAsync() ?? 0);
     }
 
+    public async Task<(HashSet<string> Accepted, HashSet<string> Pending)> ReadProviderMessageIdsAsync()
+    {
+        var accepted = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new HashSet<string>(StringComparer.Ordinal);
+        await using var db = await OpenAsync();
+        await using var command = new SqlCommand("""
+            SELECT ProviderMessageId,DlrState FROM operations.SmppPilotMessages
+            WHERE RunId=@run AND SubmitStatus=0 AND ProviderMessageId IS NOT NULL;
+            """, db);
+        command.Parameters.Add("@run", SqlDbType.UniqueIdentifier).Value = run;
+        await using var rows = await command.ExecuteReaderAsync();
+        while (await rows.ReadAsync())
+        {
+            var providerMessageId = rows.GetString(0);
+            accepted.Add(providerMessageId);
+            if (rows.IsDBNull(1)) pending.Add(providerMessageId);
+        }
+        return (accepted, pending);
+    }
+
     public static async Task<(string Stream, int Expected, int Tps)> ReadRunAsync(string connection, Guid run)
     {
         await using var db = new SqlConnection(connection);
@@ -63,6 +83,20 @@ internal sealed class PilotSql(string connection, Guid run, string stream, int e
                 ALTER TABLE operations.SmppPilotRuns ADD DlrStored int NULL;
             IF COL_LENGTH('operations.SmppPilotRuns','DlrLastPolledAt') IS NULL
                 ALTER TABLE operations.SmppPilotRuns ADD DlrLastPolledAt datetime2(3) NULL;
+            IF COL_LENGTH('operations.SmppPilotRuns','DlrBindMode') IS NULL
+                ALTER TABLE operations.SmppPilotRuns ADD DlrBindMode varchar(16) NULL;
+            IF COL_LENGTH('operations.SmppPilotRuns','DlrBindResponseCommand') IS NULL
+                ALTER TABLE operations.SmppPilotRuns ADD DlrBindResponseCommand bigint NULL;
+            IF COL_LENGTH('operations.SmppPilotRuns','DlrBindStatus') IS NULL
+                ALTER TABLE operations.SmppPilotRuns ADD DlrBindStatus bigint NULL;
+            IF COL_LENGTH('operations.SmppPilotRuns','DlrEnquireSent') IS NULL
+                ALTER TABLE operations.SmppPilotRuns ADD DlrEnquireSent int NULL;
+            IF COL_LENGTH('operations.SmppPilotRuns','DlrEnquireResponses') IS NULL
+                ALTER TABLE operations.SmppPilotRuns ADD DlrEnquireResponses int NULL;
+            IF COL_LENGTH('operations.SmppPilotRuns','DlrDrainDurationMs') IS NULL
+                ALTER TABLE operations.SmppPilotRuns ADD DlrDrainDurationMs bigint NULL;
+            IF COL_LENGTH('operations.SmppPilotRuns','DlrDrainEndReason') IS NULL
+                ALTER TABLE operations.SmppPilotRuns ADD DlrDrainEndReason varchar(32) NULL;
             """, db);
         await command.ExecuteNonQueryAsync();
         await using var index = new SqlCommand("""
@@ -72,16 +106,28 @@ internal sealed class PilotSql(string connection, Guid run, string stream, int e
         await index.ExecuteNonQueryAsync();
     }
 
-    public async Task RecordDlrDrainAsync(string queueName, int received, int stored)
+    public async Task RecordDlrDrainAsync(string queueName, int received, int stored, string bindMode = "transceiver",
+        uint? bindResponseCommand = 0x80000009, uint? bindStatus = 0, int enquireSent = 0,
+        int enquireResponses = 0, long? durationMs = null, string endReason = "submit_complete")
     {
         await using var db = await OpenAsync();
         await using var command = new SqlCommand("""
-            UPDATE operations.SmppPilotRuns SET DlrQueueName=@queue,DlrReceived=@received,DlrStored=@stored,DlrLastPolledAt=SYSUTCDATETIME()
+            UPDATE operations.SmppPilotRuns SET DlrQueueName=@queue,DlrReceived=@received,DlrStored=@stored,
+                DlrLastPolledAt=SYSUTCDATETIME(),DlrBindMode=@mode,DlrBindResponseCommand=@bindCommand,
+                DlrBindStatus=@bindStatus,DlrEnquireSent=@enquireSent,DlrEnquireResponses=@enquireResponses,
+                DlrDrainDurationMs=@duration,DlrDrainEndReason=@reason
             WHERE RunId=@run;
             """, db);
         command.Parameters.Add("@queue", SqlDbType.VarChar, 128).Value = queueName;
         command.Parameters.Add("@received", SqlDbType.Int).Value = received;
         command.Parameters.Add("@stored", SqlDbType.Int).Value = stored;
+        command.Parameters.Add("@mode", SqlDbType.VarChar, 16).Value = bindMode;
+        command.Parameters.Add("@bindCommand", SqlDbType.BigInt).Value = bindResponseCommand is { } responseCommand ? (object)(long)responseCommand : DBNull.Value;
+        command.Parameters.Add("@bindStatus", SqlDbType.BigInt).Value = bindStatus is { } status ? (object)(long)status : DBNull.Value;
+        command.Parameters.Add("@enquireSent", SqlDbType.Int).Value = enquireSent;
+        command.Parameters.Add("@enquireResponses", SqlDbType.Int).Value = enquireResponses;
+        command.Parameters.Add("@duration", SqlDbType.BigInt).Value = durationMs is { } duration ? (object)duration : DBNull.Value;
+        command.Parameters.Add("@reason", SqlDbType.VarChar, 32).Value = endReason;
         command.Parameters.Add("@run", SqlDbType.UniqueIdentifier).Value = run;
         if (await command.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("SMPP DLR drain run is missing from SQL.");
     }

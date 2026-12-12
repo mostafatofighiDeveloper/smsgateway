@@ -127,6 +127,12 @@
         </form>
         <form id="smppDrainForm">
             <label>شناسهٔ Run قبلی برای دریافت DLR <input name="runId" required pattern="[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}" maxlength="36" autocomplete="off"></label>
+            <label>حالت Bind دریافت
+                <select name="bindMode" required>
+                    <option value="receiver" selected>Receiver</option>
+                    <option value="transceiver">Transceiver</option>
+                </select>
+            </label>
             <button type="submit">فقط دریافت و ثبت DLRهای باقی‌مانده</button>
         </form>
         <p>عملیات دریافت DLR هیچ Submit جدیدی نمی‌فرستد؛ رسید ابتدا در صف Quorum اختصاصی تأیید و سپس در SQL ثبت می‌شود.</p>
@@ -512,7 +518,11 @@
         const counters = document.getElementById('smppCounters'); counters.replaceChildren();
         for (const [label, value] of [['وضعیت',data.process?.state ?? 'در حال اجرا'],['کل',data.expected],['TPS هدف',data.targetTps],
             ['تأیید Stream',data.streamConfirmed],['Submit پذیرفته',data.accepted],['Submit رد',data.rejected],
-            ['DLR دریافت‌شده',data.dlrReceived],['DLR ثبت SQL',data.receipts],['تحویل موفق',data.delivered],['در انتظار DLR',data.pendingDlr]]) {
+            ['Bind دریافت',data.dlrBindMode ?? 'ثبت نشده'],['Bind response',data.dlrBindResponseCommand == null ? '—' : `0x${Number(data.dlrBindResponseCommand).toString(16).padStart(8,'0')}`],
+            ['Bind status',data.dlrBindStatus == null ? '—' : `0x${Number(data.dlrBindStatus).toString(16).padStart(8,'0')}`],
+            ['EnquireLink',`${data.dlrEnquireResponses ?? 0}/${data.dlrEnquireSent ?? 0}`],
+            ['DLR دریافت‌شده',data.dlrReceived],['DLR ثبت SQL',data.dlrStored],['رسیدهای یکتا',data.receipts],['تحویل موفق',data.delivered],['در انتظار DLR',data.pendingDlr],
+            ['مدت Poll (ms)',data.dlrDrainDurationMs],['پایان Poll',data.dlrDrainEndReason]]) {
             const item=document.createElement('div'); item.className='state'; item.textContent=`${label}: ${value ?? '—'}`; counters.appendChild(item);
         }
         drawSmppChart(data);
@@ -555,7 +565,7 @@
             if (!selected) throw new Error('یک کانال ثبت‌شده انتخاب کنید.');
             const runId = smppDrainForm.elements.runId.value.trim();
             const body = smppBody({ expectedVersion: selected.version });
-            body.set('payload', JSON.stringify({ expectedVersion: selected.version }));
+            body.set('payload', JSON.stringify({ expectedVersion: selected.version, bindMode: smppDrainForm.elements.bindMode.value }));
             const response = await fetch(`/Admin/TestLab/smpp/channels/${selected.channelId}/runs/${runId}/drain`,
                 { method: 'POST', body, cache: 'no-store' });
             const result = await response.json().catch(() => null);
