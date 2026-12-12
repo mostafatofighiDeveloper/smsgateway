@@ -7,6 +7,7 @@ namespace SmsGateway.Api;
 internal static class TestLabEndpoint
 {
     private sealed record SimulatorStats(string Name, long Received, long Sent, int Remaining, long Failed, long Rejected);
+    private sealed record TestLabSimulator(string Name, Uri Endpoint, int Tps, int Priority = 0);
 
     internal static async Task<IResult> Status(HttpContext context, IConfiguration configuration,
         TestLabRedisProbe redisProbe, IHttpClientFactory clients, CancellationToken token)
@@ -79,28 +80,31 @@ internal static class TestLabEndpoint
 
         var simulatorResults = new List<object>();
         var routes = configuration.GetSection("DispatchScheduling:Routes").Get<SimulatorRoute[]>() ?? [];
+        var simulators = routes.Select(route => new TestLabSimulator(route.Name, route.Endpoint, route.Tps, route.Priority))
+            .Concat(configuration.GetSection("TestLab:Simulators").Get<TestLabSimulator[]>() ?? [])
+            .Where(simulator => simulator.Endpoint is { IsAbsoluteUri: true }
+                && simulator.Endpoint.Host is "127.0.0.1" or "[::1]")
+            .DistinctBy(simulator => simulator.Endpoint.GetLeftPart(UriPartial.Authority), StringComparer.OrdinalIgnoreCase)
+            .Take(32).ToArray();
         using (var http = clients.CreateClient("test-lab-simulators"))
         {
-            foreach (var route in routes.Take(32))
+            foreach (var simulator in simulators)
             {
                 var state = "UNAVAILABLE";
                 SimulatorStats? stats = null;
-                if (route.Endpoint is { IsAbsoluteUri: true } endpoint && endpoint.Host is "127.0.0.1" or "[::1]")
+                try
                 {
-                    try
+                    using var response = await http.GetAsync(new Uri(simulator.Endpoint, "/stats"), token);
+                    if (response.IsSuccessStatusCode)
                     {
-                        using var response = await http.GetAsync(new Uri(endpoint, "/stats"), token);
-                        if (response.IsSuccessStatusCode)
-                        {
-                            stats = await response.Content.ReadFromJsonAsync<SimulatorStats>(token);
-                            state = stats?.Name == route.Name ? "OK" : "IDENTITY_MISMATCH";
-                        }
+                        stats = await response.Content.ReadFromJsonAsync<SimulatorStats>(token);
+                        state = stats?.Name == simulator.Name ? "OK" : "IDENTITY_MISMATCH";
                     }
-                    catch (Exception error) when (!token.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or IOException)
-                    { }
                 }
-                simulatorResults.Add(new { id = route.Id, name = route.Name, endpoint = route.Endpoint?.GetLeftPart(UriPartial.Authority), configuredTps = route.Tps,
-                    priority = route.Priority, state, stats });
+                catch (Exception error) when (!token.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or IOException)
+                { }
+                simulatorResults.Add(new { name = simulator.Name, endpoint = simulator.Endpoint.GetLeftPart(UriPartial.Authority), configuredTps = simulator.Tps,
+                    priority = simulator.Priority, state, stats });
             }
         }
 

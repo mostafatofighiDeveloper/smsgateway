@@ -229,7 +229,8 @@
 - [x] صفحهٔ اولیهٔ MVC در `/Admin/TestLab` با محدودسازی Development/HTTPS/localhost و polling محدود
 - [x] اتصال Admin فقط از Central API با توکن ارائه‌شده در لحظه؛ عدم اتصال مستقیم Admin به زیرساخت
 - [x] endpoint داخلی API دارای enable صریح، توکن محدودزمان و شمارنده‌های واقعی SQL؛ نمایش اتصال Redis و AMQP و Simulatorهای loopback پیکربندی‌شده
-- [ ] آزمون runtime پنل/API در محیط کار با SQL Server، Redis، RabbitMQ و سه شبیه‌ساز IIS؛ ثبت شواهد و تطبیق شمارنده‌ها
+- [x] آزمون runtime پنل Admin تا Central API در محیط Development؛ تطبیق شمارنده‌های SQL و ping Redis و وضعیت `/stats` سه IIS (هر سه OK، شمارندهٔ دریافتی صفر؛ هیچ پیام ارسال نشد)
+- [ ] اتصال RabbitMQ از Test Lab با اعتبارنامهٔ معتبر؛ guest محلی رد شد (Management API 401)
 - [ ] خواندن امن عمق صف‌های RabbitMQ/Redis، Consumer و watermarkها
 - [ ] مدیریت نسخه‌دار پویای Simulatorها و افزودن Simulator بدون تغییر کد
 - [ ] ارسال آزمایشی محدود و ایمن تک‌بخشی/چندبخشی فقط به Simulator از مسیر پذیرش واقعی
