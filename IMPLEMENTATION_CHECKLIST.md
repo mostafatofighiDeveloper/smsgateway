@@ -229,6 +229,7 @@
 - [x] صفحهٔ اولیهٔ MVC در `/Admin/TestLab` با محدودسازی Development/HTTPS/localhost و polling محدود
 - [x] اتصال Admin فقط از Central API با توکن ارائه‌شده در لحظه؛ عدم اتصال مستقیم Admin به زیرساخت
 - [x] endpoint داخلی API دارای enable صریح، توکن محدودزمان و شمارنده‌های واقعی SQL؛ نمایش اتصال Redis و AMQP و Simulatorهای loopback پیکربندی‌شده
+- [x] نمودار اولیهٔ معماری با nodeهای پویا برای Simulator و برچسب جداگانهٔ پاسخ، اتصال، پیکربندی و نبود مدرک
 - [x] آزمون runtime پنل Admin تا Central API در محیط Development؛ تطبیق شمارنده‌های SQL و ping Redis و وضعیت `/stats` سه IIS (هر سه OK، شمارندهٔ دریافتی صفر؛ هیچ پیام ارسال نشد)
 - [ ] اتصال RabbitMQ از Test Lab با اعتبارنامهٔ معتبر؛ guest محلی رد شد (Management API 401)
 - [ ] خواندن امن عمق صف‌های RabbitMQ/Redis، Consumer و watermarkها
@@ -236,5 +237,5 @@
 - [ ] ارسال آزمایشی محدود و ایمن تک‌بخشی/چندبخشی فقط به Simulator از مسیر پذیرش واقعی
 - [ ] ردیابی واقعی پارت‌ها شامل SubmitResponse، DLR و اثر مالی
 - [ ] TestRun محدود، سنجه‌های عملکرد واقعی و نمودار؛ نمایش صریح دادهٔ در دسترس نبودن
-- [ ] نمودار معماری زنده و اتصال nodeها به trace/صف‌ها
+- [ ] تکمیل نمودار معماری با نرخ/خطا و اتصال nodeها به صف‌ها و Message Trace واقعی
 - پذیرش کامل نسخهٔ پایه تا تکمیل موارد ضروری بالا و آزمون محیطی تأیید نشده است؛ جزئیات دقیق در IMPLEMENTATION_STATUS.md و DEVELOPMENT.md ثبت شده است.

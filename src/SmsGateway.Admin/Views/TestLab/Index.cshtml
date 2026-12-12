@@ -12,6 +12,7 @@
         section{background:white;border:1px solid #dfe3e8;border-radius:8px;padding:1rem;margin:1rem 0}
         .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:.75rem}
         .state{font-weight:bold}.ok{color:#087443}.bad{color:#a52a2a}label{display:block;margin:.5rem 0}
+        .architecture{display:flex;flex-wrap:wrap;align-items:stretch;gap:.55rem}.node{border:1px solid #d5dbe2;border-radius:7px;padding:.65rem;min-width:145px;max-width:230px;background:#fff}.node h3{font-size:.95rem;margin:.1rem 0 .45rem}.node p{font-size:.82rem;margin:.3rem 0}.arrow{align-self:center;color:#596675;font-weight:bold}
         input,button{padding:.6rem;font:inherit}table{width:100%;border-collapse:collapse}th,td{text-align:right;padding:.55rem;border-bottom:1px solid #e4e6e9}
         .muted{color:#5d6672}pre{white-space:pre-wrap;overflow-wrap:anywhere}
     </style>
@@ -30,6 +31,11 @@
             <span id="sampleTime" class="muted"></span>
         </form>
         <p id="error" class="bad" role="status"></p>
+    </section>
+    <section>
+        <h2>نمودار معماری و وضعیت نمونه‌برداری</h2>
+        <div id="architecture" class="architecture" aria-live="polite"></div>
+        <p class="muted">پیکان‌ها مسیر معماری را نشان می‌دهند؛ اجرای پیام در این صفحه تأیید نشده است. وضعیت CONFIGURED فقط پیکربندی را ثابت می‌کند. موارد UNKNOWN و NOT_AVAILABLE عمداً بدون دادهٔ تخمینی می‌مانند.</p>
     </section>
     <section>
         <h2>اتصال زیرساخت</h2>
@@ -61,6 +67,15 @@
     const supportLabels = {simulatorManagement:'مدیریت شبیه‌ساز',messageTrace:'ردیابی پیام',testRuns:'مدیریت اجرای تست',rabbitQueueDepths:'عمق صف RabbitMQ',redisQueueDepths:'عمق صف Redis',performanceMetrics:'معیارهای عملکرد'};
     function box(parent, name, value) { const el=document.createElement('div'); el.className='state'; el.textContent=`${name}: ${value ?? 'UNKNOWN'}`; if(value==='OK')el.classList.add('ok'); else if(value==='UNAVAILABLE'||value==='NOT_CONFIGURED')el.classList.add('bad'); parent.appendChild(el); }
     function draw(data) {
+        const architecture=document.getElementById('architecture'); architecture.replaceChildren();
+        for(const [index,node] of (data.architecture ?? []).entries()) {
+            if(index>0){const arrow=document.createElement('span');arrow.className='arrow';arrow.textContent='→';arrow.setAttribute('aria-hidden','true');architecture.appendChild(arrow);}
+            const card=document.createElement('article');card.className='node';
+            const title=document.createElement('h3');title.textContent=node.name ?? node.id;card.appendChild(title);
+            const state=document.createElement('p');state.className='state';state.textContent=node.state ?? 'UNKNOWN';
+            if(['OK','CONNECTED','RESPONDING'].includes(node.state))state.classList.add('ok');else if(['UNAVAILABLE','NOT_CONFIGURED'].includes(node.state))state.classList.add('bad');card.appendChild(state);
+            const evidence=document.createElement('p');evidence.className='muted';evidence.textContent=node.evidence ?? 'مدرک در دسترس نیست';card.appendChild(evidence);architecture.appendChild(card);
+        }
         const infra=document.getElementById('infrastructure'); infra.replaceChildren();
         box(infra,'محیط',data.environment); box(infra,'SQL Server',data.sql); box(infra,'Redis',data.redis); box(infra,'RabbitMQ',data.rabbitMq);
         const queues=document.getElementById('queues'); queues.replaceChildren();

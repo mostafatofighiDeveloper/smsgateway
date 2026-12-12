@@ -8,6 +8,8 @@ internal static class TestLabEndpoint
 {
     private sealed record SimulatorStats(string Name, long Received, long Sent, int Remaining, long Failed, long Rejected);
     private sealed record TestLabSimulator(string Name, Uri Endpoint, int Tps, int Priority = 0);
+    private sealed record SimulatorReport(string Name, string Endpoint, int ConfiguredTps, int Priority,
+        string State, SimulatorStats? Stats);
 
     internal static async Task<IResult> Status(HttpContext context, IConfiguration configuration,
         TestLabRedisProbe redisProbe, IHttpClientFactory clients, CancellationToken token)
@@ -78,7 +80,7 @@ internal static class TestLabEndpoint
             { }
         }
 
-        var simulatorResults = new List<object>();
+        var simulatorResults = new List<SimulatorReport>();
         var routes = configuration.GetSection("DispatchScheduling:Routes").Get<SimulatorRoute[]>() ?? [];
         var simulators = routes.Select(route => new TestLabSimulator(route.Name, route.Endpoint, route.Tps, route.Priority))
             .Concat(configuration.GetSection("TestLab:Simulators").Get<TestLabSimulator[]>() ?? [])
@@ -103,10 +105,31 @@ internal static class TestLabEndpoint
                 }
                 catch (Exception error) when (!token.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or IOException)
                 { }
-                simulatorResults.Add(new { name = simulator.Name, endpoint = simulator.Endpoint.GetLeftPart(UriPartial.Authority), configuredTps = simulator.Tps,
-                    priority = simulator.Priority, state, stats });
+                simulatorResults.Add(new SimulatorReport(simulator.Name,
+                    simulator.Endpoint.GetLeftPart(UriPartial.Authority), simulator.Tps, simulator.Priority, state, stats));
             }
         }
+
+        var architecture = new List<object>
+        {
+            new { id = "central-api", name = "Central API", state = "RESPONDING", evidence = "پاسخ همین درخواست" },
+            new { id = "admission", name = "پذیرش پیام", state = "NOT_SAMPLED", evidence = "در این Test Lab درخواستی پذیرفته نشد" },
+            new { id = "sql", name = "SQL Admission / Outbox", state = sqlState, evidence = "نمونه‌برداری خواندنی SQL" },
+            new { id = "rabbit-streams", name = "RabbitMQ Streams", state = "NOT_AVAILABLE", evidence = "offset و نرخ Stream خوانده نمی‌شود" },
+            new { id = "redis", name = "Redis", state = redisState, evidence = "فقط PING؛ عمق صف خوانده نمی‌شود" },
+            new { id = "scheduler", name = "Scheduler", state = configuration.GetValue<bool>("DispatchScheduling:Enabled") ? "CONFIGURED" : "NOT_CONFIGURED", evidence = "وضعیت runtime مستقل در دسترس نیست" },
+            new { id = "dispatch", name = "Dispatch", state = routes.Length > 0 ? "CONFIGURED" : "NOT_CONFIGURED", evidence = "وجود route در پیکربندی" }
+        };
+        architecture.AddRange(simulatorResults.Select(simulator => (object)new
+        {
+            id = $"simulator-{simulator.Name}", name = simulator.Name, state = simulator.State,
+            evidence = $"GET /stats؛ TPS تنظیم‌شده {simulator.ConfiguredTps}"
+        }));
+        architecture.AddRange([
+            new { id = "dlr-quorum", name = "DLR Quorum Queue", state = "NOT_AVAILABLE", evidence = "عمق صف و consumer خوانده نمی‌شود" },
+            new { id = "delivery", name = "Delivery Processor", state = configuration.GetValue<bool>("DlrProcessing:Enabled") ? "CONFIGURED" : "NOT_CONFIGURED", evidence = "پیکربندی؛ نه شمارندهٔ پردازش" },
+            new { id = "financial", name = "Settlement / Finance", state = sqlState, evidence = counts.TryGetValue("settlementPending", out var pending) ? $"موعد تسویهٔ باز: {pending}" : "شمارنده در دسترس نیست" }
+        ]);
 
         return Results.Ok(new
         {
@@ -117,6 +140,7 @@ internal static class TestLabEndpoint
             rabbitMq = rabbitState,
             queues = counts,
             simulators = simulatorResults,
+            architecture,
             support = new { simulatorManagement = "NOT_IMPLEMENTED", messageTrace = "NOT_IMPLEMENTED", testRuns = "NOT_IMPLEMENTED",
                 rabbitQueueDepths = "NOT_AVAILABLE", redisQueueDepths = "NOT_AVAILABLE", performanceMetrics = "NOT_AVAILABLE" }
         });
