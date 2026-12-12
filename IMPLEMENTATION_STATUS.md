@@ -1,11 +1,11 @@
 # Implementation status
 
-Baseline before this increment: d186074; branch nextgen/bootstrap.
+Baseline before this increment: previous repository revision; branch nextgen/bootstrap. Historical notes below retain their original scope; latest Test Lab status is recorded at the end.
 Completed: six-project net10.0 skeleton; SDK 10.0.103 pinned; C#14, nullable and warnings-as-errors; central package management enabled (no external packages yet).
-API liveness exists; readiness returns 503 until durable admission is configured. Admin is a minimal host, not a functional control center.
+API liveness exists; readiness returns 503 until durable admission is configured. Admin now has an initial read-only Test Lab status page; it is not yet a functional test control center.
 Verification: dotnet build SmsGateway.slnx --configuration Release — passed, 0 warnings, 0 errors.
 Verification: ./scripts/Test-Architecture.ps1 — passed direct/transitive project dependency checks.
-Pending: domain invariants and unit tests, authentication, durable storage, actual admin, all messaging paths and integration/fault tests.
+Pending at original baseline: domain invariants and unit tests, authentication, durable storage, actual admin, all messaging paths and integration/fault tests. See current progress at the end of this file.
 No capacity or production-readiness claim. Legacy contracts unavailable.
 
 ## Send-attempt domain increment
@@ -280,3 +280,10 @@ TX01 text admission: server-owned GSM-7/UCS-2 segmentation and 16-bit concatenat
 ۳۰ بخش، ۱۰ درخواست به هر سایت، بدون رد ظرفیت یا درخواست اضافه. ظرفیت یک در هر سه سایت پر شد. سقف یک TPS با فاصلهٔ حداقل یک ثانیه بین ثبت قصد ارسال‌های متوالی هر حساب کنترل شد. زمان دقیق ورود درخواست به IIS اندازه‌گیری نشد. تأخیر صف با روش نزدیک‌ترین رتبه در صدک ۵۰ برابر ۴۰۶۱، صدک ۹۵ برابر ۹۹۴۳ و بیشینه ۱۱۰۰۲ میلی‌ثانیه بود. هر مشتری در هر نوبت یک بار سرویس گرفت. این نمونه، تضمین عدالت زیر بار پیوسته یا ظرفیت چند میزبان نیست.
 
 در اجراهای مقدماتی دادهٔ نامعتبر مجوز، زمان ناکافی آماده‌سازی، بن‌بست خواندن گزارش و پاسخ خالی IIS هنگام بازیابی مشاهده شد. در آزمون نهایی فهرست مجاز معتبر، فرصت آماده‌سازی، خواندن قصد ارسال با READPAST و انتظار محدود برای سلامت به کار رفت. داده‌های مصنوعی اجراهای ناقص در SQL باقی مانده‌اند و در ارقام بالا نیامده‌اند.
+
+## Dynamic Live Test Lab — نسخهٔ پایهٔ اولیه
+Admin اکنون مسیر MVC فارسی `/Admin/TestLab` دارد و فقط به Central API درخواست می‌دهد. Endpoint داخلی API فقط با HTTPS، localhost، محیط Development، پرچم صریح `TestLab:Enabled` و توکن trusted دارای انقضا فعال می‌شود. نمونه‌برداری هر ۱۰ ثانیه از پنل، اتصال SQL/Redis و اتصال AMQP تنظیم‌شده را می‌سنجد؛ شمارنده‌های SQL و `/stats` شبیه‌سازهای loopback در `DispatchScheduling:Routes` را می‌خواند. اطلاعات محرمانهٔ Simulator بازگردانده نمی‌شود. مشاهدهٔ صف read-only است.
+
+محدودیت‌ها: RabbitMQ فقط به‌صورت اتصال AMQP تأیید می‌شود و عمق صف/quorum یا Stream خوانده نمی‌شود؛ عمق Redis Stream/لیست‌ها خوانده نمی‌شود. فقط routeهای پیکربندی‌شدهٔ موجود به شکل read-only دیده می‌شوند و مدیریت پویا/ذخیرهٔ نسخه‌دار نداریم. API پنلی برای ارسال پیام، trace، TestRun، نمودار عملکرد و CPU/RAM/GC ندارد. بنابراین هیچ‌یک از این‌ها تکمیل‌شده محسوب نمی‌شوند و هیچ معیار پذیرش V5 Test Lab تأیید محیطی نشده است.
+
+Verification: `dotnet build SmsGateway.sln -c Release -v:minimal` — موفق، ۰ هشدار و ۰ خطا؛ `dotnet test SmsGateway.sln -c Release -v:minimal` — ۲۴/۲۴؛ `pwsh -NoProfile -File scripts/Test-Architecture.ps1` — موفق؛ `git diff --check` — موفق. Smoke محدود: GET صفحهٔ Admin در Development/HTTPS/localhost برابر ۲۰۰، `/health/live` برابر ۲۰۰، و endpoint Test Lab با تنظیم پیش‌فرض خاموش برابر ۴۰۴ بود. آزمون اتصال واقعی SQL/Redis/RabbitMQ و سه IIS از طریق endpoint اجرا نشده؛ تنظیمات trusted محلی لازم است و در مخزن ثبت نمی‌شود. پیام واقعی ارسال نشده است.

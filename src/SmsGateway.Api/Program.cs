@@ -3,6 +3,10 @@ using SmsGateway.Api;
 using SmsGateway.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddHttpClient("test-lab-simulators", client =>
+    { client.Timeout = TimeSpan.FromSeconds(2); client.MaxResponseContentBufferSize = 8192; })
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+builder.Services.AddSingleton<TestLabRedisProbe>();
 builder.Services.AddTx02Relay(builder.Configuration);
 builder.Services.AddTx14Materializer(builder.Configuration);
 builder.Services.AddTx14ByteMonitor(builder.Configuration);
@@ -17,6 +21,7 @@ if (builder.Configuration.GetValue<bool>("Settlement:Enabled"))
 var app = builder.Build();
 app.MapDlrSimulator();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));
+app.MapGet("/api/v1/internal/test-lab/status", TestLabEndpoint.Status);
 app.MapGet("/api/v1/submissions/{submissionId:long}", SubmissionReportEndpoint.Handle);
 app.MapGet("/health/ready", () => Results.Problem(
     title: "Durable admission is not configured", statusCode: 503));

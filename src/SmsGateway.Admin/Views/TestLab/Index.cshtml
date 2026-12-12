@@ -1,0 +1,90 @@
+@{
+    ViewData["Title"] = "آزمایشگاه زنده";
+}
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>@ViewData["Title"]</title>
+    <style>
+        body{font-family:Tahoma,Arial,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#f6f7f9;color:#20242a}
+        section{background:white;border:1px solid #dfe3e8;border-radius:8px;padding:1rem;margin:1rem 0}
+        .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:.75rem}
+        .state{font-weight:bold}.ok{color:#087443}.bad{color:#a52a2a}label{display:block;margin:.5rem 0}
+        input,button{padding:.6rem;font:inherit}table{width:100%;border-collapse:collapse}th,td{text-align:right;padding:.55rem;border-bottom:1px solid #e4e6e9}
+        .muted{color:#5d6672}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+    </style>
+</head>
+<body>
+<main>
+    <h1>آزمایشگاه زندهٔ توسعه</h1>
+    <p class="muted">فقط Central API را می‌خواند. دسترسی فقط در Development و روی localhost فعال است. این صفحه هیچ پیامی ارسال یا صفی را تغییر نمی‌دهد.</p>
+    <section>
+        <form id="statusForm" method="post" action="/Admin/TestLab/status">
+            @Html.AntiForgeryToken()
+            <label for="credential">توکن داخلی Test Lab (۶۴ رقم هگز؛ فقط در حافظهٔ همین صفحه)</label>
+            <input id="credential" name="credential" type="password" minlength="64" maxlength="64" pattern="[A-Fa-f0-9]{64}" autocomplete="off" required>
+            <button type="submit">خواندن وضعیت</button>
+            <button id="stopPolling" type="button" disabled>توقف به‌روزرسانی</button>
+            <span id="sampleTime" class="muted"></span>
+        </form>
+        <p id="error" class="bad" role="status"></p>
+    </section>
+    <section>
+        <h2>اتصال زیرساخت</h2>
+        <div class="grid" id="infrastructure"></div>
+    </section>
+    <section>
+        <h2>شمارنده‌های واقعی SQL</h2>
+        <div id="queues" class="grid"></div>
+        <p class="muted">عمق RabbitMQ و Redis از API فعلی قابل‌خواندن نیست و به‌عنوان دادهٔ واقعی ارائه نمی‌شود.</p>
+    </section>
+    <section>
+        <h2>شبیه‌سازهای مسیریابی پیکربندی‌شده</h2>
+        <table><thead><tr><th>نام</th><th>Endpoint محلی</th><th>TPS پیکربندی</th><th>وضعیت</th><th>دریافتی</th><th>باقی‌مانده</th><th>خطا / رد</th></tr></thead><tbody id="simulators"></tbody></table>
+        <p class="muted">مدیریت پویا (ایجاد، ویرایش، شروع/توقف) هنوز پیاده‌سازی نشده است.</p>
+    </section>
+    <section>
+        <h2>قابلیت‌های پشتیبانی‌نشده</h2>
+        <div id="support" class="grid"></div>
+        <p>ارسال تک/چندبخشی از پنل، Message Trace، Test Run، نمودار عملکرد و تغییر پایدار نسخه‌دار تنظیمات هنوز پیاده‌سازی نشده‌اند؛ بنابراین معیار پذیرش نسخهٔ پایه کامل نیست.</p>
+    </section>
+</main>
+<script>
+(() => {
+    const form = document.getElementById('statusForm');
+    const credential = document.getElementById('credential');
+    const stop = document.getElementById('stopPolling');
+    let timer = null, busy = false;
+    const labels = {sqlOutboxPending:'Outbox منتشرنشده', dispatchInFlight:'ارسال در حال انجام', dlrPendingCorrelation:'DLR در انتظار تطبیق', attemptsLastMinute:'قصد ارسال در دقیقهٔ اخیر', submitResultsLastMinute:'پاسخ ارسال در دقیقهٔ اخیر', settlementPending:'تسویهٔ در انتظار', eligibleParts:'پارت واجد شرایط'};
+    const supportLabels = {simulatorManagement:'مدیریت شبیه‌ساز',messageTrace:'ردیابی پیام',testRuns:'مدیریت اجرای تست',rabbitQueueDepths:'عمق صف RabbitMQ',redisQueueDepths:'عمق صف Redis',performanceMetrics:'معیارهای عملکرد'};
+    function box(parent, name, value) { const el=document.createElement('div'); el.className='state'; el.textContent=`${name}: ${value ?? 'UNKNOWN'}`; if(value==='OK')el.classList.add('ok'); else if(value==='UNAVAILABLE'||value==='NOT_CONFIGURED')el.classList.add('bad'); parent.appendChild(el); }
+    function draw(data) {
+        const infra=document.getElementById('infrastructure'); infra.replaceChildren();
+        box(infra,'محیط',data.environment); box(infra,'SQL Server',data.sql); box(infra,'Redis',data.redis); box(infra,'RabbitMQ',data.rabbitMq);
+        const queues=document.getElementById('queues'); queues.replaceChildren();
+        for(const [key,value] of Object.entries(data.queues ?? {})) box(queues,labels[key] ?? key,value);
+        const tbody=document.getElementById('simulators'); tbody.replaceChildren();
+        for(const sim of data.simulators ?? []) { const tr=document.createElement('tr'); const values=[sim.name,sim.endpoint,sim.configuredTps,sim.state,sim.stats?.received ?? '—',sim.stats?.remaining ?? '—',`${sim.stats?.failed ?? '—'} / ${sim.stats?.rejected ?? '—'}`]; for(const value of values){const td=document.createElement('td');td.textContent=String(value ?? '—');tr.appendChild(td);} tbody.appendChild(tr); }
+        const support=document.getElementById('support'); support.replaceChildren();
+        for(const [key,value] of Object.entries(data.support ?? {})) box(support,supportLabels[key] ?? key,value);
+        document.getElementById('sampleTime').textContent=`آخرین نمونه: ${data.sampledAtUtc ?? 'نامشخص'}`;
+    }
+    async function refresh() {
+        if(busy || !credential.value) return; busy=true;
+        try {
+            const body=new URLSearchParams(new FormData(form));
+            const response=await fetch(form.action,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body,credentials:'same-origin',cache:'no-store'});
+            if(!response.ok) throw new Error(response.status===401?'توکن رد شد.':`Central API پاسخ ${response.status} داد.`);
+            draw(await response.json()); document.getElementById('error').textContent='';
+        } catch(error) { document.getElementById('error').textContent=error.message ?? 'خطا در خواندن وضعیت'; }
+        finally { busy=false; }
+    }
+    form.addEventListener('submit',async e=>{e.preventDefault(); await refresh(); if(timer===null){timer=setInterval(refresh,10000);stop.disabled=false;}});
+    stop.addEventListener('click',()=>{if(timer!==null)clearInterval(timer);timer=null;stop.disabled=true;});
+    window.addEventListener('pagehide',()=>{if(timer!==null)clearInterval(timer);});
+})();
+</script>
+</body>
+</html>

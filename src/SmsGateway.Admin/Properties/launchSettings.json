@@ -3,12 +3,13 @@
     "Development": {
       "commandName": "Project",
       "launchBrowser": true,
-      "launchUrl": "refund-rules",
+      "launchUrl": "Admin/TestLab",
       "applicationUrl": "https://localhost:7212",
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
         "DOTNET_ENVIRONMENT": "Development",
-        "RefundRules__ApiBaseUrl": "https://localhost:7211"
+        "RefundRules__ApiBaseUrl": "https://localhost:7211",
+        "TestLab__ApiBaseUrl": "https://localhost:7211"
       }
     }
   }

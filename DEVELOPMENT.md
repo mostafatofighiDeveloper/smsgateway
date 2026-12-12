@@ -14,7 +14,7 @@ Run `pwsh -NoProfile -File scripts/Test-RedisDispatch.ps1` with PowerShell 7.4+,
     pwsh -File scripts/Test-Architecture.ps1
     dotnet run --project src/SmsGateway.Api
 
-This is the initial skeleton only. API readiness intentionally returns 503; no SMS submission endpoint is implemented.
+API readiness intentionally returns 503 until the durable admission route is configured. The Test Lab section below describes the read-only local status page; it does not enable message submission from Admin.
 
 For another computer, clone the repository and switch to nextgen/bootstrap. Before work use git pull --ff-only; after a detailed Persian commit use git push. Resolve diverged history deliberately; do not force-push shared work.
 
@@ -27,3 +27,11 @@ TX01 internal ingress uses HTTPS POST /api/v1/internal/admissions with Authoriza
 ### Single-submission integration test
 
 Run `pwsh -NoProfile -File scripts/Test-FullCycle.ps1` from the repository with PowerShell 7.4+, .NET 10.0.103, a localhost development HTTPS certificate, local .\MainServer/SmsGatewayDB and Docker. Use idle IIS simulator sites in the default D:\SmsGateway\ProviderSimulator layout. Reserve loopback ports 5180, 15552, 15673 and 16380. The script starts disposable RabbitMQ and Redis containers and briefly takes each simulator offline to apply temporary appsettings.Production.json overrides. The first two sites deliver and the third reports failure. Existing override files block creation. The runner removes its overrides and containers on exit. After a forced interruption inspect those files, app_offline.htm and cycle-* containers before reuse. SQL fixtures remain for audit. Only synthetic identifiers go to loopback simulators. The default IisDispatch mode still runs independently.
+
+### آزمایشگاه زندهٔ محلی (نسخهٔ پایه)
+
+در Visual Studio یا با `dotnet run`، API روی `https://localhost:7211` و Admin روی `https://localhost:7212` اجرا می‌شوند. مسیر `/Admin/TestLab` فقط در Development و روی HTTPS/localhost باز است. Admin فقط از endpoint داخلی Central API استفاده می‌کند و اتصال مستقیمی به SQL، Redis یا RabbitMQ ندارد. صفحه هر ۱۰ ثانیه نمونه‌برداری خواندنی انجام می‌دهد؛ درخواست صف‌ها را مصرف، تأیید، پاک یا تغییر نمی‌دهد.
+
+برای فعال‌کردن endpoint در همان نشست توسعه، API به مقادیر محلی زیر نیاز دارد: `TestLab__Enabled=true`، `TestLab__TrustedClient__Sha256` (SHA-256 توکن تصادفی ۶۴رقمی که در صفحه وارد می‌شود)، و `TestLab__TrustedClient__ExpiresAt` (زمان انقضای ISO 8601). برای Redis، `TestLab__Redis` یا `DispatchScheduling__Redis` خوانده می‌شود. SQL از `ConnectionStrings:SmsGateway` فعلی استفاده می‌کند. اتصال RabbitMQ از `TestLab__Rabbit__Enabled/Host/Port/VirtualHost/User/Password` یا تنظیمات فعال `DlrProcessing` گرفته می‌شود. هیچ‌یک از رمزها یا توکن‌ها را در فایل ردیابی‌شده، مستندات یا commit قرار ندهید.
+
+صفحه شمارنده‌های واقعی SQL را نشان می‌دهد. شبیه‌سازها فقط از `DispatchScheduling:Routes` خوانده می‌شوند و `/stats` آن‌ها با GET بررسی می‌شود؛ توکن Simulator نمایش داده نمی‌شود. نتیجهٔ «NOT_CONFIGURED»، «UNAVAILABLE» یا «NOT_IMPLEMENTED» مدرک اتصال/قابلیت نیست. عمق صف RabbitMQ/Redis، مدیریت پویای Simulator، ارسال تست از پنل، Message Trace، Test Run، و نمودارهای عملکرد هنوز پیاده‌سازی نشده‌اند. برای آن‌ها عدد ساختگی تولید نمی‌شود؛ معیار پذیرش نسخهٔ پایه تا فراهم‌شدن APIهای خواندنی/عملیاتی امن و آزمون محیطی باز است.
