@@ -17,7 +17,12 @@ public static class TextAdmissionEndpoint
     {
         var client = configuration.GetSection("Admission:TrustedClient");
         if (!TrustedClientAuthentication.IsAuthorized(context, client)) return Results.Unauthorized();
-        var key = context.Request.Headers["Idempotency-Key"].ToString();
+        return await AdmitAsync(request, context.Request.Headers["Idempotency-Key"].ToString(), client, configuration, 255, token);
+    }
+
+    internal static async Task<IResult> AdmitAsync(TextAdmissionRequest request, string key,
+        IConfiguration client, IConfiguration configuration, int maximumParts, CancellationToken token)
+    {
         if (!Regex.IsMatch(key, @"\A[A-Za-z0-9._:-]{1,128}\z")
             || request.Recipient is null || !Regex.IsMatch(request.Recipient, @"\A\+[1-9][0-9]{1,14}\z")
             || request.Sender is null || !Regex.IsMatch(request.Sender, @"\A[A-Za-z0-9]{3,15}\z")
@@ -41,6 +46,7 @@ public static class TextAdmissionEndpoint
             $"{customer}:{scope}:{key}:{Convert.ToHexString(hash)}"));
         try { parts = SmsTextSegmenter.Segment(request.Text, segmentIdentity); }
         catch (ArgumentException) { return Failure(422, "unsupported_text_or_length"); }
+        if (parts.Count > maximumParts) return Failure(422, "test_lab_part_limit");
         try
         {
             var result = await new SqlAdmission(connection).AdmitTextAsync(customer, scope, key, hash,

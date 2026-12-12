@@ -100,4 +100,16 @@ public sealed class TestLabController(IHttpClientFactory clients, IConfiguration
 
     private bool IsLocalDevelopment() => environment.IsDevelopment() && Request.IsHttps
         && Request.Host.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+
+    [HttpPost("messages/submit")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(8192)]
+    public Task<IActionResult> SubmitMessage([FromForm] string credential, [FromForm] string payload, CancellationToken token) =>
+        Forward("POST", "/api/v1/internal/test-lab/messages/", credential, payload, token);
+
+    [HttpPost("messages/{id:long}/trace")]
+    [ValidateAntiForgeryToken]
+    [RequestSizeLimit(1024)]
+    public Task<IActionResult> TraceMessage(long id, [FromForm] string credential, CancellationToken token) =>
+        Forward("GET", $"/api/v1/internal/test-lab/messages/{id}", credential, null, token);
 }

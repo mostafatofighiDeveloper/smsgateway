@@ -17,7 +17,7 @@ using SmsGateway.Infrastructure;
 using StackExchange.Redis;
 
 internal sealed class FullCycle(string connection, SqlConnection db, Guid owner, string user,
-    string password, CancellationToken token, Guid? publisherScope = null)
+    string password, CancellationToken token, Guid? publisherScope = null, int labParts = 0)
 {
     private readonly Guid scope = publisherScope ?? Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
     public long Customer => customer;
@@ -25,6 +25,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
     private readonly SqlPartScheduler scheduler = new(connection);
     private long customer;
     private long submission;
+    private int PartCount => labParts == 0 ? 3 : labParts;
     private const string Redis = "127.0.0.1:16380";
 
     private static void Require(bool ok, string step)
@@ -55,27 +56,29 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
                 VALUES(@c,'Cycle',DATEADD(day,-1,SYSUTCDATETIME()),NEWID());
             INSERT customer.RecipientConsents(CustomerId,Recipient,GrantedAt,EvidenceId)
                 VALUES(@c,'+12025550123',SYSUTCDATETIME(),NEWID());
-            INSERT customer.AdmissionRefundProfiles VALUES(@c,'cycle','Transactional',1,1);
+            INSERT customer.AdmissionRefundProfiles VALUES(@c,@clientScope,'Transactional',1,1);
             COMMIT; SELECT @c;
             """, db);
         seed.Parameters.AddWithValue("@name", producer);
         seed.Parameters.AddWithValue("@owner", owner);
         seed.Parameters.AddWithValue("@scope", scope);
+        seed.Parameters.AddWithValue("@clientScope", labParts == 0 ? "cycle" : "test-lab");
         customer = (long)(await seed.ExecuteScalarAsync(token))!;
         await AdmitAsync();
         await using var read = Query("""
             SELECT p.Id FROM messaging.Parts p JOIN messaging.Messages m ON m.Id=p.MessageId
             JOIN messaging.AdmissionReservations r ON r.SubmissionId=m.SubmissionId
             JOIN customer.RefundPartScopes f ON f.PartId=p.Id
-            WHERE m.SubmissionId=@s AND r.TotalMinor=30 AND p.ConcatTotal=3 AND p.ConcatIndex=p.Ordinal
-              AND (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId=@c)=970
+            WHERE m.SubmissionId=@s AND r.TotalMinor=10*@parts
+              AND ((@parts=1 AND p.ConcatTotal IS NULL) OR (p.ConcatTotal=@parts AND p.ConcatIndex=p.Ordinal))
+              AND (SELECT AvailableMinor FROM customer.AdmissionCredit WHERE CustomerId=@c)=1000-10*@parts
             ORDER BY p.Ordinal
             """);
         var parts = new List<long>();
         await using (var rows = await read.ExecuteReaderAsync(token))
             while (await rows.ReadAsync(token)) parts.Add(rows.GetInt64(0));
-        Require(parts.Count == 3, "Missing parts, scope or reservation.");
-        Console.WriteLine($"submission={submission} customer={customer} parts={string.Join(',', parts)} reserved=30");
+        Require(parts.Count == PartCount, "Missing parts, scope or reservation.");
+        Console.WriteLine($"submission={submission} customer={customer} parts={string.Join(',', parts)} reserved={PartCount * 10}");
         await PublishAsync(!deferSchedule);
         if (deferSchedule) return parts;
         var due = DateTime.UtcNow.AddSeconds(2);
@@ -91,6 +94,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         var cmd = new SqlCommand(sql, db);
         cmd.Parameters.AddWithValue("@s", submission);
         cmd.Parameters.AddWithValue("@c", customer);
+        cmd.Parameters.AddWithValue("@parts", PartCount);
         return cmd;
     }
 
@@ -98,6 +102,25 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
 
     private async Task AdmitAsync()
     {
+        if (labParts != 0)
+        {
+            await WithPanelAsync(async (http, form) =>
+            {
+                form["payload"] = JsonSerializer.Serialize(new { key = Guid.NewGuid(), text = new string('A', 480) });
+                await PanelPostAsync(http, "submit", form, System.Net.HttpStatusCode.UnprocessableEntity);
+                var payload = JsonSerializer.Serialize(new { key = Guid.NewGuid(), text = new string('A', labParts == 1 ? 12 : 330) });
+                form["payload"] = payload;
+                foreach (var replay in new[] { false, true })
+                {
+                    var value = await PanelPostAsync(http, "submit", form);
+                    var id = value.GetProperty("submissionId").GetInt64();
+                    Require(value.GetProperty("isReplay").GetBoolean() == replay && (!replay || id == submission)
+                        && value.GetProperty("parts").GetInt32() == labParts, "Panel admission or replay failed.");
+                    submission = id;
+                }
+            });
+            return;
+        }
         var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("https://127.0.0.1:0");
@@ -133,6 +156,44 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
             submission = id;
         }
         await api.StopAsync(token);
+    }
+
+    private async Task WithPanelAsync(Func<HttpClient, Dictionary<string,string>, Task> action)
+    {
+        var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
+        builder.WebHost.UseUrls("https://localhost:7213");
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:SmsGateway"] = connection, ["TestLab:Enabled"] = "true",
+            ["TestLab:TrustedClient:Sha256"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(secret))),
+            ["TestLab:TrustedClient:ExpiresAt"] = DateTimeOffset.UtcNow.AddMinutes(2).ToString("O"),
+            ["TestLab:Messages:Enabled"] = "true", ["TestLab:Messages:CustomerId"] = customer.ToString(),
+            ["TestLab:Messages:UnitPriceMinor"] = "10", ["TestLab:Messages:Currency"] = "IRR",
+            ["TestLab:Messages:Scope"] = "test-lab", ["TestLab:Messages:PolicyVersionId"] = (1000000000 + customer).ToString(),
+            ["DispatchScheduling:Enabled"] = "true", ["DispatchScheduling:CustomerId"] = customer.ToString(),
+            ["DispatchScheduling:Endpoint"] = "http://127.0.0.1:5221/submit"
+        });
+        await using var api = builder.Build();
+        api.MapTestLabMessages();
+        await api.StartAsync(token);
+        using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
+        var page = await http.GetStringAsync("https://localhost:7214/Admin/TestLab", token);
+        var csrf = System.Text.RegularExpressions.Regex.Match(page,
+            "name=\"__RequestVerificationToken\" type=\"hidden\" value=\"([^\"]+)\"").Groups[1].Value;
+        Require(csrf.Length > 0 && page.Contains("messageForm", StringComparison.Ordinal), "Panel form missing.");
+        await action(http, new() { ["credential"] = secret, ["__RequestVerificationToken"] = csrf });
+        await api.StopAsync(token);
+    }
+
+    private async Task<JsonElement> PanelPostAsync(HttpClient http, string path, Dictionary<string,string> form,
+        HttpStatusCode expected = HttpStatusCode.OK)
+    {
+        using var body = new FormUrlEncodedContent(form);
+        using var response = await http.PostAsync($"https://localhost:7214/Admin/TestLab/messages/{path}", body, token);
+        Require(response.StatusCode == expected, $"Panel {path} returned {(int)response.StatusCode}, expected {(int)expected}.");
+        if (expected == HttpStatusCode.NotFound) return default;
+        return await response.Content.ReadFromJsonAsync<JsonElement>(token);
     }
 
     private async Task PublishAsync(bool injectCut)
@@ -267,6 +328,28 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
     public async Task VerifyAsync()
     {
         Require((await DueAsync()).Count == 0, "Attempted parts became eligible.");
+        if (labParts != 0)
+        {
+            await WithPanelAsync(async (http, form) =>
+            {
+                var trace = await PanelPostAsync(http, $"{submission}/trace", form);
+                await PanelPostAsync(http, $"{long.MaxValue}/trace", form, HttpStatusCode.NotFound);
+                var parts = trace.GetProperty("parts").EnumerateArray().ToArray();
+                Require(trace.GetProperty("reservedMinor").GetInt32() == 10 * labParts
+                    && trace.TryGetProperty("publishedAtUtc", out _) && parts.Length == labParts, "Incomplete admission evidence.");
+                Require(parts.All(p => p.GetProperty("attempts").GetArrayLength() == 1
+                    && p.GetProperty("attempts")[0].GetProperty("submitOutcome").GetString() == "Accepted"
+                    && p.TryGetProperty("receiptId", out _) && p.GetProperty("capturedMinor").GetInt32() == 10),
+                    "Missing submit, receipt or capture evidence.");
+                Require(parts.Sum(p => p.TryGetProperty("refunds", out var refunds) ? refunds.GetArrayLength() : 0)
+                    == (labParts == 3 ? 1 : 0), "Unexpected refund evidence.");
+                Require(parts.Select(p => p.GetProperty("delivery").GetString()).SequenceEqual(
+                    labParts == 1 ? ["Delivered"] : new[] { "Delivered", "Delivered", "Failed" }),
+                    "Unexpected delivery evidence.");
+                Console.WriteLine($"TEST_LAB_MESSAGE_PASS submission={submission} parts={parts.Length} captured={parts.Length * 10}");
+            });
+            return;
+        }
         await using var cmd = Query("""
             IF (SELECT COUNT(*) FROM messaging.Submissions WHERE CustomerId=@c) <> 1
               OR (SELECT COUNT(*) FROM messaging.SendAttempts a JOIN messaging.Parts p ON p.Id=a.PartId

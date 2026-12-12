@@ -20,7 +20,7 @@
 <body>
 <main>
     <h1>آزمایشگاه زندهٔ توسعه</h1>
-    <p class="muted">فقط Central API را می‌خواند. دسترسی فقط در Development و روی localhost فعال است. این صفحه هیچ پیامی ارسال یا صفی را تغییر نمی‌دهد.</p>
+    <p class="muted">دسترسی در Development روی localhost فعال است. پذیرش آزمایشی به شبیه‌ساز محلی و سقف سه قسمت محدود است.</p>
     <section>
         <form id="statusForm" method="post" action="/Admin/TestLab/status">
             @Html.AntiForgeryToken()
@@ -68,9 +68,27 @@
         </form>
     </section>
     <section>
+        <h2>ارسال و ردیابی پیام آزمایشی</h2>
+        <form id="messageForm">
+            <label>متن مصنوعی <textarea required maxlength="480" name="text" rows="3"></textarea></label>
+            <button type="submit">پذیرش آزمایشی</button>
+        </form>
+        <form id="traceForm">
+            <label>شناسهٔ پذیرش <input name="submission" required inputmode="numeric" pattern="[0-9]{1,19}"></label>
+            <button type="submit">خواندن شواهد</button>
+        </form>
+        <p id="messageStatus" role="status"></p>
+        <p id="messageSummary"></p>
+        <table>
+            <thead><tr><th>قسمت</th><th>پاسخ ارسال</th><th>DLR</th><th>اثر مالی</th></tr></thead>
+            <tbody id="messageParts"></tbody>
+        </table>
+        <details><summary>جزئیات شناسه‌ها و زمان‌های ثبت</summary><pre id="messageTrace" dir="ltr"></pre></details>
+    </section>
+    <section>
         <h2>قابلیت‌های پشتیبانی‌نشده</h2>
         <div id="support" class="grid"></div>
-        <p>ارسال تک/چندبخشی، Message Trace، Test Run، نمودار عملکرد، SMPP و ساخت خودکار میزبان Simulator هنوز در دسترس نیستند.</p>
+        <p>Test Run، نمودار عملکرد، SMPP و ساخت خودکار میزبان Simulator هنوز در دسترس نیستند.</p>
     </section>
 </main>
 <script>
@@ -115,6 +133,74 @@
     form.addEventListener('submit',async e=>{e.preventDefault(); await refresh(); if(timer===null){timer=setInterval(refresh,10000);stop.disabled=false;}});
     stop.addEventListener('click',()=>{if(timer!==null)clearInterval(timer);timer=null;stop.disabled=true;});
     window.addEventListener('pagehide',()=>{if(timer!==null)clearInterval(timer);});
+
+    const messageForm = document.getElementById('messageForm');
+    const traceForm = document.getElementById('traceForm');
+    const messageStatus = document.getElementById('messageStatus');
+    const traceOutput = document.getElementById('messageTrace');
+    const messageSummary = document.getElementById('messageSummary');
+    const messageParts = document.getElementById('messageParts');
+    function clearTrace() {
+        traceOutput.textContent = '';
+        messageSummary.textContent = '';
+        messageParts.replaceChildren();
+    }
+    function showTrace(trace) {
+        const total = records => (records ?? []).reduce((sum, record) => sum + record.amountMinor, 0);
+        messageSummary.textContent = `رزرو ${trace.reservedMinor} ${trace.currency} · انتشار ${trace.publishedAtUtc ?? 'در انتظار مدرک'}`;
+        for (const part of trace.parts ?? []) {
+            const row = messageParts.insertRow();
+            const outcomes = part.attempts?.map(a => a.submitOutcome ?? a.attemptState).join('، ');
+            row.insertCell().textContent = `${part.ordinal} (${part.partId})`;
+            row.insertCell().textContent = outcomes || 'در انتظار مدرک';
+            row.insertCell().textContent = part.delivery ?? 'در انتظار مدرک';
+            row.insertCell().textContent = `برداشت ${part.capturedMinor ?? 'ثبت نشده'} · آزادسازی ${total(part.releases)} · بازگشت ${total(part.refunds)}`;
+        }
+        traceOutput.textContent = JSON.stringify(trace, null, 2);
+    }
+    let pendingMessage = null, readingMessage = false;
+    async function messageRequest(path, payload) {
+        const body = new URLSearchParams(new FormData(form));
+        if (payload) body.set('payload', JSON.stringify(payload));
+        const response = await fetch('/Admin/TestLab/messages/' + path, { method: 'POST', body, cache: 'no-store' });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) {
+            if (path === 'submit' && [400, 401, 404, 422].includes(response.status)) pendingMessage = null;
+            throw new Error(data?.code ?? data?.detail ?? ('پاسخ API: ' + response.status));
+        }
+        return data;
+    }
+    async function messageAction(action) {
+        if (readingMessage || !form.reportValidity()) return;
+        readingMessage = true;
+        try { await action(); }
+        catch (error) { messageStatus.textContent = error.message; }
+        finally { readingMessage = false; }
+    }
+    messageForm.addEventListener('submit', event => {
+        event.preventDefault();
+        messageAction(async () => {
+            const text = messageForm.elements.text.value;
+            if (pendingMessage && pendingMessage.text !== text) {
+                throw new Error('نتیجهٔ درخواست قبلی مشخص نیست. متن همان درخواست را برای تلاش دوباره وارد کنید.');
+            }
+            pendingMessage ??= { key: crypto.randomUUID(), text };
+            const result = await messageRequest('submit', pendingMessage);
+            pendingMessage = null;
+            clearTrace();
+            traceForm.elements.submission.value = result.submissionId;
+            messageStatus.textContent = `پذیرش ${result.submissionId} · ${result.parts} قسمت · ${result.status}`;
+        });
+    });
+    traceForm.addEventListener('submit', event => {
+        event.preventDefault();
+        messageAction(async () => {
+            clearTrace();
+            const trace = await messageRequest(traceForm.elements.submission.value + '/trace');
+            showTrace(trace);
+            messageStatus.textContent = 'فقط شواهد ثبت‌شده نمایش داده می‌شوند.';
+        });
+    });
 
     const editor = document.getElementById('simulatorEditor');
     const managed = document.getElementById('managed');

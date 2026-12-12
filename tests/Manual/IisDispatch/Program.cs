@@ -13,7 +13,8 @@ using SmsGateway.Domain;
 using SmsGateway.Infrastructure;
 
 var hostedLoad = args.Length==10 && args[0]=="--hosted-load";
-var full = args is ["--full"];
+var labParts = args is ["--lab-single"] ? 1 : args is ["--lab-multipart"] ? 3 : 0;
+var full = args is ["--full"] || labParts != 0;
 var routing = args is ["--routing", _];
 if (!hostedLoad && !full && !routing && args.Length != 0) throw new ArgumentException("Expected --full or no arguments.");
 var connectionString = Required("TX02_SQL_CONNECTION");
@@ -21,9 +22,10 @@ if (!new SqlConnectionStringBuilder(connectionString).InitialCatalog.Equals("Sms
     throw new InvalidOperationException("Use the development SmsGatewayDB.");
 var manifest = Environment.GetEnvironmentVariable("IIS_SIM_PROFILES")
     ?? @"D:\SmsGateway\ProviderSimulator\operator\profiles.json";
-var profiles = JsonSerializer.Deserialize<Profile[]>(await File.ReadAllTextAsync(manifest))
+var profiles = JsonSerializer.Deserialize<Profile[]>(labParts != 0
+    ? Required("TESTLAB_FIXTURE_PROFILES") : await File.ReadAllTextAsync(manifest))
     ?? throw new InvalidOperationException("Simulator profiles are missing.");
-if (profiles.Length != 3 || !profiles.Select(p => p.Port).Order().SequenceEqual([5191, 5192, 5193])
+if (profiles.Length != 3 || !profiles.Select(p => p.Port).Order().SequenceEqual(labParts != 0 ? [5221, 5222, 5223] : [5191, 5192, 5193])
     || profiles.Select(p => p.GatewayPort).Distinct().Count() != 1)
     throw new InvalidOperationException("Expected three IIS profiles on ports 5191–5193 with one callback port.");
 
@@ -77,16 +79,16 @@ try
         return;
     }
     var owner = Guid.NewGuid();
-    var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token) : null;
+    var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token, labParts: labParts) : null;
     var parts = cycle == null ? await SeedAsync(observation, owner, token) : await cycle.AdmitAndPublishAsync();
     var store = new SqlSubmitResultStore(connectionString);
     using var checkHttp = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
     await using var ingress = await QuorumDlrIngress.OpenAsync(broker, queue, token);
-    for (var index = 0; index < profiles.Length; index++)
+    for (var index = 0; index < (labParts == 1 ? 1 : profiles.Length); index++)
     {
         var profile = profiles[index];
         using var health = await checkHttp.GetAsync($"http://127.0.0.1:{profile.Port}/stats", token);
-        if (health.StatusCode != HttpStatusCode.OK || !health.Headers.Server.Any(s => s.Product?.Name == "Microsoft-IIS"))
+        if (health.StatusCode != HttpStatusCode.OK || (labParts == 0 && !health.Headers.Server.Any(s => s.Product?.Name == "Microsoft-IIS")))
             throw new InvalidOperationException($"Port {profile.Port} did not respond from IIS.");
         var before = full ? await ReceivedAsync(health, token) : 0;
         using var adapter = new IisSimulatorSubmitter(new Uri($"http://127.0.0.1:{profile.Port}/submit"), profile.SubmitToken, index + 1);
@@ -144,7 +146,7 @@ try
                 if (await ReceivedAsync(stats, token) != before + 1)
                     throw new InvalidOperationException($"Expected one HTTP submit on {profile.Port}.");
             }
-            Console.WriteLine($"IIS {profile.Port} TX05=durable TX06=accepted DLR=PendingCorrelation->Linked replay=no-extra-effect");
+            Console.WriteLine($"Simulator {profile.Port} TX05=durable TX06=accepted DLR=PendingCorrelation->Linked replay=no-extra-effect");
             break;
         }
     }

@@ -112,7 +112,7 @@ internal static class TestLabEndpoint
         var architecture = new List<object>
         {
             new { id = "central-api", name = "Central API", state = "RESPONDING", evidence = "پاسخ همین درخواست" },
-            new { id = "admission", name = "پذیرش پیام", state = "NOT_SAMPLED", evidence = "در این Test Lab درخواستی پذیرفته نشد" },
+            new { id = "admission", name = "پذیرش پیام", state = "NOT_SAMPLED", evidence = "شواهد هر پذیرش با شناسهٔ آن در بخش ردیابی دیده می‌شود" },
             new { id = "sql", name = "SQL Admission / Outbox", state = sqlState, evidence = "نمونه‌برداری خواندنی SQL" },
             new { id = "rabbit-streams", name = "RabbitMQ Streams", state = "NOT_AVAILABLE", evidence = "offset و نرخ Stream خوانده نمی‌شود" },
             new { id = "redis", name = "Redis", state = redisState, evidence = "فقط PING؛ عمق صف خوانده نمی‌شود" },
@@ -140,7 +140,9 @@ internal static class TestLabEndpoint
             queues = counts,
             simulators = simulatorResults,
             architecture,
-            support = new { simulatorManagement = "VERSIONED_HTTP", messageTrace = "NOT_IMPLEMENTED", testRuns = "NOT_IMPLEMENTED",
+            support = new { simulatorManagement = "VERSIONED_HTTP",
+                messageTrace = configuration.GetValue<bool>("TestLab:Messages:Enabled") ? "DEVELOPMENT_ENABLED" : "NOT_CONFIGURED",
+                testRuns = "NOT_IMPLEMENTED",
                 rabbitQueueDepths = "NOT_AVAILABLE", redisQueueDepths = "NOT_AVAILABLE", performanceMetrics = "NOT_AVAILABLE" }
         });
     }

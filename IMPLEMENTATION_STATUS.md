@@ -303,3 +303,12 @@ Verification: `dotnet build SmsGateway.sln -c Release -v:minimal` — موفق،
 `dotnet build SmsGateway.sln -c Release -v:q` با صفر خطا و هشدار موفق شد. `pwsh -NoProfile -File scripts/Test-TestLabSimulators.ps1 -FirstPort 5205 -ManageIis -TestBusyDrain` روی هر سه سایت Start، Stop، Drain، Disable و Enable را از مسیر HTTP پنل و Central API آزمود. سایت‌های ۵۱۹۱، ۵۱۹۲ و ۵۱۹۳ به ترتیب با TPS برابر ۱۲، ۸ و ۴ در پایان Running بودند. شمارندهٔ دریافت روی هر سه ثابت ماند.
 
 در فرایند ایزوله روی پورت ۵۲۰۵ یک درخواست مصنوعی بدون گیرنده یا متن ثبت شد. Drain ابتدا با remaining=1 مشاهده شد. بازپخش همان درخواست پاسخ ۲۰۲ با همان شناسه داد و درخواست جدید با ۵۰۳ رد شد. مقصد callback ایزوله تحویل را تأیید نکرد و شمارندهٔ failed یک واحد بالا رفت. پس از پایان آن تلاش، remaining=0 و وضعیت Stopped شد. این آزمون موفقیت تحویل DLR را نمی‌سنجد. هیچ پیامک واقعی ارسال نشد و هیچ صف عملیاتی مصرف یا حذف نشد.
+## پذیرش و ردیابی پیام مصنوعی در Test Lab
+
+پنل با توکن آزمایشگاه و کلید تکرار از منطق مشترک پذیرش متن Central API استفاده می‌کند. مسیر به Development، HTTPS/localhost، SQL توسعه، مشتری مجزا و dispatch تک Simulator loopback محدود است. رد درخواست بیش از سه قسمت با ۴۲۲ بررسی شد. جدول Trace از Outbox، وضعیت تلاش و SubmitResult، DLR و دفاتر مالی SQL برای شناسهٔ پذیرش همان scope می‌خواند.
+
+آزمون `pwsh -NoProfile -File scripts/Test-FullCycle.ps1 -TestLabParts 1` برای پذیرش ۲۰۰۱۶ یک قسمت، یک DLR تحویل‌شده و برداشت ۱۰ واحد را نشان داد. حالت `-TestLabParts 3` برای پذیرش ۲۰۰۱۷ سه قسمت، دو DLR تحویل‌شده و یک ناموفق، برداشت ۳۰ واحد و یک بازگشت ۱۰ واحد را تأیید کرد. بازپخش پذیرش و ارسال اثری تکراری نداشت و در اجرای سه‌قسمتی شناسهٔ ناموجود Trace با ۴۰۴ رد شد. اجرای مقدماتی تک‌قسمتی به دلیل استفاده از scope اشتباه در دادهٔ آزمایشی متوقف شد. پس از اصلاح seed همان سناریو موفق شد.
+
+تکرار تک‌قسمتی روی پذیرش ۲۰۰۱۸، برداشت ۱۰ واحد و پاسخ‌های ۴۲۲ برای چهار قسمت و ۴۰۴ برای شناسهٔ ناموجود را نیز تأیید کرد. `dotnet build SmsGateway.sln -c Release -v:q` بدون خطا و هشدار، `dotnet test SmsGateway.sln -c Release --no-build -v:q` با ۲۴ تست موفق و `pwsh -NoProfile -File scripts/Test-Architecture.ps1` موفق بودند.
+
+در این آزمون مسیر HTTP واقعی Admin و API، SQL توسعه و RabbitMQ/Redis موقت و شبیه‌سازهای جدا روی loopback استفاده شدند. Runner فراخوانی انتشار، زمان‌بندی و تسویه را با سرویس‌های موجود مرحله‌بندی کرد. اجرای یکپارچه با تنظیم HostedService از خود پنل هنوز آزموده نشده است. هیچ پیامک واقعی ارسال نشد و هیچ صف یا سایت عملیاتی دست‌کاری نشد.
