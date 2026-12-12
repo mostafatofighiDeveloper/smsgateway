@@ -7,7 +7,6 @@ namespace SmsGateway.Api;
 internal static class TestLabEndpoint
 {
     private sealed record SimulatorStats(string Name, long Received, long Sent, int Remaining, long Failed, long Rejected);
-    private sealed record TestLabSimulator(string Name, Uri Endpoint, int Tps, int Priority = 0);
     private sealed record SimulatorReport(string Name, string Endpoint, int ConfiguredTps, int Priority,
         string State, SimulatorStats? Stats);
 
@@ -82,8 +81,8 @@ internal static class TestLabEndpoint
 
         var simulatorResults = new List<SimulatorReport>();
         var routes = configuration.GetSection("DispatchScheduling:Routes").Get<SimulatorRoute[]>() ?? [];
-        var simulators = routes.Select(route => new TestLabSimulator(route.Name, route.Endpoint, route.Tps, route.Priority))
-            .Concat(configuration.GetSection("TestLab:Simulators").Get<TestLabSimulator[]>() ?? [])
+        var simulators = routes.Select(route => new TestLabSimulatorProfile(route.Name, route.Endpoint, route.Tps, route.Priority, route.Token))
+            .Concat(configuration.GetSection("TestLab:Simulators").Get<TestLabSimulatorProfile[]>() ?? [])
             .Where(simulator => simulator.Endpoint is { IsAbsoluteUri: true }
                 && simulator.Endpoint.Host is "127.0.0.1" or "[::1]")
             .DistinctBy(simulator => simulator.Endpoint.GetLeftPart(UriPartial.Authority), StringComparer.OrdinalIgnoreCase)
@@ -141,7 +140,7 @@ internal static class TestLabEndpoint
             queues = counts,
             simulators = simulatorResults,
             architecture,
-            support = new { simulatorManagement = "NOT_IMPLEMENTED", messageTrace = "NOT_IMPLEMENTED", testRuns = "NOT_IMPLEMENTED",
+            support = new { simulatorManagement = "VERSIONED_HTTP", messageTrace = "NOT_IMPLEMENTED", testRuns = "NOT_IMPLEMENTED",
                 rabbitQueueDepths = "NOT_AVAILABLE", redisQueueDepths = "NOT_AVAILABLE", performanceMetrics = "NOT_AVAILABLE" }
         });
     }

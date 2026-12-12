@@ -49,12 +49,28 @@
     <section>
         <h2>شبیه‌سازهای مسیریابی پیکربندی‌شده</h2>
         <table><thead><tr><th>نام</th><th>Endpoint محلی</th><th>TPS پیکربندی</th><th>وضعیت</th><th>دریافتی</th><th>باقی‌مانده</th><th>خطا / رد</th></tr></thead><tbody id="simulators"></tbody></table>
-        <p class="muted">مدیریت پویا (ایجاد، ویرایش، شروع/توقف) هنوز پیاده‌سازی نشده است.</p>
+        <h3>مدیریت نسخه‌ها</h3>
+        <button id="manageReload" type="button">خواندن فهرست مدیریت</button>
+        <p id="manageResult" role="status"></p>
+        <ul id="managed"></ul>
+        <form id="simulatorEditor">
+            <label>نام <input name="name" required maxlength="64"></label>
+            <label>آدرس HTTP محلی <input name="endpoint" type="url" required placeholder="http://127.0.0.1:5191"></label>
+            <label>TPS <input name="tps" type="number" min="1" max="1000" value="10" required></label>
+            <label>ظرفیت صف محلی <input name="maxPending" type="number" min="1" max="4096" value="128" required></label>
+            <label>تأخیر پاسخ (ms) <input name="responseDelayMs" type="number" min="0" max="10000" value="20" required></label>
+            <label>درصد خطای پذیرش <input name="submitFailurePercent" type="number" min="0" max="100" value="0" required></label>
+            <label>درصد تحویل موفق <input name="deliverySuccessPercent" type="number" min="0" max="100" value="85" required></label>
+            <label>کمینه تأخیر تحویل (ms) <input name="minDeliveryDelayMs" type="number" min="0" max="60000" value="100" required></label>
+            <label>بیشینه تأخیر تحویل (ms) <input name="maxDeliveryDelayMs" type="number" min="0" max="60000" value="1500" required></label>
+            <button type="submit" id="saveSimulator">ایجاد نسخهٔ اول</button>
+            <button type="reset">پاک کردن فرم</button>
+        </form>
     </section>
     <section>
         <h2>قابلیت‌های پشتیبانی‌نشده</h2>
         <div id="support" class="grid"></div>
-        <p>ارسال تک/چندبخشی از پنل، Message Trace، Test Run، نمودار عملکرد و تغییر پایدار نسخه‌دار تنظیمات هنوز پیاده‌سازی نشده‌اند؛ بنابراین معیار پذیرش نسخهٔ پایه کامل نیست.</p>
+        <p>ارسال تک/چندبخشی، Message Trace، Test Run، نمودار عملکرد، SMPP و ساخت خودکار میزبان Simulator هنوز در دسترس نیستند.</p>
     </section>
 </main>
 <script>
@@ -99,6 +115,94 @@
     form.addEventListener('submit',async e=>{e.preventDefault(); await refresh(); if(timer===null){timer=setInterval(refresh,10000);stop.disabled=false;}});
     stop.addEventListener('click',()=>{if(timer!==null)clearInterval(timer);timer=null;stop.disabled=true;});
     window.addEventListener('pagehide',()=>{if(timer!==null)clearInterval(timer);});
+
+    const editor = document.getElementById('simulatorEditor');
+    const managed = document.getElementById('managed');
+    const manageResult = document.getElementById('manageResult');
+    const save = document.getElementById('saveSimulator');
+    let editing = null, managing = false;
+    async function manage(path, payload) {
+        const body = new URLSearchParams(new FormData(form));
+        if (payload) body.set('payload', JSON.stringify(payload));
+        const response = await fetch('/Admin/TestLab/simulators/' + path, { method: 'POST', body, cache: 'no-store' });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.error ?? (data?.currentVersion ? 'نسخهٔ فعلی: ' + data.currentVersion : 'پاسخ API: ' + response.status));
+        return data;
+    }
+    async function populate() {
+        const rows = await manage('list');
+        managed.replaceChildren();
+        if (!rows.length) managed.textContent = 'هنوز Simulator ثبت نشده است.';
+        for (const row of rows) {
+            const config = row.configuration;
+            const item = document.createElement('li');
+            item.textContent = `${config.name} · v${config.version} · ${config.endpoint} · TPS ${config.tps} · ${config.desiredState} / ${row.runtime?.state ?? '—'} · ${row.runtimeStatus} · ${config.recordedAtUtc} `;
+            function button(label, action) {
+                const element = document.createElement('button');
+                element.type = 'button';
+                element.textContent = label;
+                element.addEventListener('click', action);
+                item.appendChild(element);
+            }
+            function prepare(mode) {
+                editing = { mode, config };
+                for (const field of editor.elements) {
+                    if (field.name && config[field.name] !== undefined) field.value = config[field.name];
+                }
+                editor.elements.endpoint.readOnly = mode === 'update';
+                if (mode === 'clone') {
+                    editor.elements.name.value = '';
+                    editor.elements.endpoint.value = '';
+                }
+                save.textContent = mode === 'clone' ? 'ساخت Clone' : 'ثبت نسخهٔ جدید';
+                editor.elements.name.focus();
+            }
+            button('ویرایش', () => prepare('update'));
+            button('Clone', () => prepare('clone'));
+            for (const action of config.desiredState === 'Disabled' ? ['enable'] : ['start','stop','drain','disable']) {
+                button(action, () => run(async () => {
+                    const result = await manage(config.simulatorId + '/commands', { expectedVersion: config.version, action });
+                    manageResult.textContent = 'نتیجهٔ اعمال: ' + result.runtimeStatus;
+                    await populate();
+                }));
+            }
+            managed.appendChild(item);
+        }
+    }
+    async function run(action) {
+        if (managing || !form.reportValidity()) return;
+        managing = true;
+        manageResult.textContent = '';
+        try { await action(); }
+        catch (error) { manageResult.textContent = error.message; }
+        finally { managing = false; }
+    }
+    document.getElementById('manageReload').addEventListener('click', () => run(populate));
+    editor.addEventListener('reset', () => {
+        editing = null;
+        editor.elements.endpoint.readOnly = false;
+        save.textContent = 'ایجاد نسخهٔ اول';
+    });
+    editor.addEventListener('submit', event => {
+        event.preventDefault();
+        run(async () => {
+            const input = Object.fromEntries(new FormData(editor));
+            input.protocol = 'HTTP';
+            for (const field of editor.querySelectorAll('input[type=number]')) input[field.name] = Number(field.value);
+            let result;
+            if (!editing) result = await manage('create', input);
+            else {
+                const { mode, config } = editing;
+                const payload = mode === 'clone'
+                    ? { expectedVersion: config.version, name: input.name, endpoint: input.endpoint }
+                    : { expectedVersion: config.version, input };
+                result = await manage(config.simulatorId + '/' + mode, payload);
+            }
+            manageResult.textContent = 'نسخه ثبت شد · وضعیت runtime: ' + result.runtimeStatus;
+            editor.reset();
+            await populate();
+        });
+    });
 })();
 </script>
 </body>

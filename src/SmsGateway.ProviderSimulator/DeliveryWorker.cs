@@ -11,7 +11,7 @@ internal sealed class DeliveryWorker(SimulatorQueue queue, SimulatorSettings set
     {
         await foreach (var delivery in queue.Reader.ReadAllAsync(token))
         {
-            await Task.Delay(Random.Shared.Next(settings.MinDeliveryDelayMs, settings.MaxDeliveryDelayMs + 1), token);
+            await Task.Delay(queue.NextDeliveryDelayMilliseconds(), token);
             var payload = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 externalId = delivery.ProviderMessageId,

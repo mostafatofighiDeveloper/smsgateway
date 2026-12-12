@@ -14,6 +14,7 @@ internal sealed record SimulatorSettings
     public int Workers { get; init; } = 2;
     public int MaxCallbackAttempts { get; init; } = 4;
     public bool EnableFaultScenarios { get; init; }
+    public bool EnableTestLabControl { get; init; }
 
     public void Validate()
     {

@@ -22,6 +22,7 @@ var app = builder.Build();
 app.MapDlrSimulator();
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive" }));
 app.MapGet("/api/v1/internal/test-lab/status", TestLabEndpoint.Status);
+app.MapTestLabSimulatorManagement();
 app.MapGet("/api/v1/submissions/{submissionId:long}", SubmissionReportEndpoint.Handle);
 app.MapGet("/health/ready", () => Results.Problem(
     title: "Durable admission is not configured", statusCode: 503));

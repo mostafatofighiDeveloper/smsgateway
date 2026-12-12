@@ -233,7 +233,9 @@
 - [x] آزمون runtime پنل Admin تا Central API در محیط Development؛ تطبیق شمارنده‌های SQL و ping Redis و وضعیت `/stats` سه IIS (هر سه OK، شمارندهٔ دریافتی صفر؛ هیچ پیام ارسال نشد)
 - [ ] اتصال RabbitMQ از Test Lab با اعتبارنامهٔ معتبر؛ guest محلی رد شد (Management API 401)
 - [ ] خواندن امن عمق صف‌های RabbitMQ/Redis، Consumer و watermarkها
-- [ ] مدیریت نسخه‌دار پویای Simulatorها و افزودن Simulator بدون تغییر کد
+- [x] ثبت نسخه در Central API/SQL، ایجاد، ویرایش، Clone و کنترل HTTP از Admin روی دو Simulator با TPS متفاوت
+- [ ] استقرار باینری دارای کنترل روی سه سایت IIS موجود و آزمون فرمان‌ها روی خود سایت‌ها
+- [ ] ساخت خودکار میزبان Simulator و پشتیبانی SMPP
 - [ ] ارسال آزمایشی محدود و ایمن تک‌بخشی/چندبخشی فقط به Simulator از مسیر پذیرش واقعی
 - [ ] ردیابی واقعی پارت‌ها شامل SubmitResponse، DLR و اثر مالی
 - [ ] TestRun محدود، سنجه‌های عملکرد واقعی و نمودار؛ نمایش صریح دادهٔ در دسترس نبودن

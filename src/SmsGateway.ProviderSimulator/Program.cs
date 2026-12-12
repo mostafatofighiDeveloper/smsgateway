@@ -35,12 +35,27 @@ app.UseStaticFiles();
 app.UseRateLimiter();
 app.MapGet("/stats", (SimulatorQueue queue) => Results.Ok(queue.Stats()));
 var expected = Convert.FromHexString(settings.SubmitTokenSha256);
-app.MapPost("/submit", async (HttpContext context, SimulatedSubmission request, SimulatorQueue queue, CancellationToken token) =>
+bool Authorized(HttpContext context)
 {
     var authorization = context.Request.Headers.Authorization.ToString();
-    if (!authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) || authorization.Length != 71
-        || !CryptographicOperations.FixedTimeEquals(expected, SHA256.HashData(Encoding.UTF8.GetBytes(authorization[7..]))))
-        return Results.Unauthorized();
+    return authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) && authorization.Length == 71
+        && CryptographicOperations.FixedTimeEquals(expected, SHA256.HashData(Encoding.UTF8.GetBytes(authorization[7..])));
+}
+if (settings.EnableTestLabControl)
+{
+app.MapGet("/admin/status", (HttpContext context, SimulatorQueue queue) =>
+    Authorized(context) ? Results.Ok(queue.Stats()) : Results.Unauthorized());
+app.MapPut("/admin/config", (HttpContext context, SimulatorRuntimeConfiguration configuration, SimulatorQueue queue) =>
+{
+    if (!Authorized(context)) return Results.Unauthorized();
+    try { return Results.Ok(queue.Apply(configuration)); }
+    catch (InvalidOperationException) { return Results.Conflict(new { error = "The version is stale or conflicting." }); }
+    catch (ArgumentException) { return Results.BadRequest(new { error = "Configuration is invalid or unsupported." }); }
+}).WithMetadata(new RequestSizeLimitAttribute(2048));
+}
+app.MapPost("/submit", async (HttpContext context, SimulatedSubmission request, SimulatorQueue queue, CancellationToken token) =>
+{
+    if (!Authorized(context)) return Results.Unauthorized();
     if (request.RequestId == Guid.Empty) return Results.BadRequest();
     var fault = context.Request.Headers["X-Simulator-Scenario"].ToString();
     if (fault.Length != 0)
@@ -63,7 +78,8 @@ app.MapPost("/submit", async (HttpContext context, SimulatedSubmission request, 
     var admission = queue.Submit(request.RequestId);
     if (admission.Status == 429) context.Response.Headers.RetryAfter = "1";
     if (admission.Status != 202) return Results.StatusCode(admission.Status);
-    if (settings.ResponseDelayMs > 0) await Task.Delay(settings.ResponseDelayMs, token);
+    var responseDelay = queue.ResponseDelayMilliseconds;
+    if (responseDelay > 0) await Task.Delay(responseDelay, token);
     return Results.Json(new { admission.ProviderMessageId }, statusCode: 202);
 }).RequireRateLimiting("submit").WithMetadata(new RequestSizeLimitAttribute(1024));
 app.Run();
