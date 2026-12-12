@@ -18,7 +18,8 @@ using StackExchange.Redis;
 
 internal sealed class FullCycle(string connection, SqlConnection db, Guid owner, string user,
     string password, CancellationToken token, Guid? publisherScope = null, int labParts = 0,
-    Profile? hostedSimulator = null, bool failedHostedDlr = false, string? hostedDlrQueue = null)
+    Profile? hostedSimulator = null, bool failedHostedDlr = false, string? hostedDlrQueue = null,
+    bool interactiveLab = false)
 {
     private readonly Guid scope = publisherScope ?? Guid.Parse(Environment.GetEnvironmentVariable("CYCLE_SCOPE")!);
     public long Customer => customer;
@@ -168,7 +169,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
     {
         var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
-        builder.WebHost.UseUrls("https://localhost:7213");
+        builder.WebHost.UseUrls(interactiveLab ? "https://localhost:7211" : "https://localhost:7213");
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:SmsGateway"] = connection, ["TestLab:Enabled"] = "true",
@@ -202,10 +203,11 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         api.MapTestLabMessages();
         await api.StartAsync(token);
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
-        var page = await http.GetStringAsync("https://localhost:7214/Admin/TestLab", token);
+        var page = await http.GetStringAsync($"https://localhost:{(interactiveLab ? 7212 : 7214)}/Admin/TestLab", token);
         var csrf = System.Text.RegularExpressions.Regex.Match(page,
             "name=\"__RequestVerificationToken\" type=\"hidden\" value=\"([^\"]+)\"").Groups[1].Value;
         Require(csrf.Length > 0 && page.Contains("messageForm", StringComparison.Ordinal), "Panel form missing.");
+        if (interactiveLab) Console.WriteLine($"TEST_LAB_INTERACTIVE_READY credential={secret} customer={customer}");
         await action(http, new() { ["credential"] = secret, ["__RequestVerificationToken"] = csrf });
         await api.StopAsync(token);
     }
@@ -214,7 +216,7 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
         HttpStatusCode expected = HttpStatusCode.OK)
     {
         using var body = new FormUrlEncodedContent(form);
-        using var response = await http.PostAsync($"https://localhost:7214/Admin/TestLab/messages/{path}", body, token);
+        using var response = await http.PostAsync($"https://localhost:{(interactiveLab ? 7212 : 7214)}/Admin/TestLab/messages/{path}", body, token);
         Require(response.StatusCode == expected, $"Panel {path} returned {(int)response.StatusCode}, expected {(int)expected}.");
         if (expected == HttpStatusCode.NotFound) return default;
         return await response.Content.ReadFromJsonAsync<JsonElement>(token);
@@ -292,14 +294,34 @@ internal sealed class FullCycle(string connection, SqlConnection db, Guid owner,
     {
         await WithPanelAsync(async (http, form) =>
         {
-            form["payload"] = JsonSerializer.Serialize(new { key = Guid.NewGuid(), text = new string('A', labParts == 1 ? 12 : 330) });
-            var admitted = await PanelPostAsync(http, "submit", form);
-            submission = admitted.GetProperty("submissionId").GetInt64();
-            Require(!admitted.GetProperty("isReplay").GetBoolean() && admitted.GetProperty("parts").GetInt32() == labParts,
-                "Unexpected hosted admission.");
-            var replay = await PanelPostAsync(http, "submit", form);
-            Require(replay.GetProperty("isReplay").GetBoolean() && replay.GetProperty("submissionId").GetInt64() == submission,
-                "Hosted replay changed identity.");
+            if (interactiveLab)
+            {
+                var until = DateTime.UtcNow.AddSeconds(90);
+                while (true)
+                {
+                    await using var find = Query("""
+                        SELECT TOP(1) s.Id FROM messaging.Submissions s
+                        JOIN messaging.IdempotencyClaims k ON k.SubmissionId=s.Id AND k.CustomerId=@c
+                        WHERE s.CustomerId=@c AND k.ClientScope='test-lab' AND k.[Key] LIKE 'lab-%'
+                        ORDER BY s.Id;
+                        """);
+                    var value = await find.ExecuteScalarAsync(token);
+                    if (value is long id) { submission = id; break; }
+                    Require(DateTime.UtcNow < until, "No message was submitted from the open panel.");
+                    await Task.Delay(500, token);
+                }
+            }
+            else
+            {
+                form["payload"] = JsonSerializer.Serialize(new { key = Guid.NewGuid(), text = new string('A', labParts == 1 ? 12 : 330) });
+                var admitted = await PanelPostAsync(http, "submit", form);
+                submission = admitted.GetProperty("submissionId").GetInt64();
+                Require(!admitted.GetProperty("isReplay").GetBoolean() && admitted.GetProperty("parts").GetInt32() == labParts,
+                    "Unexpected hosted admission.");
+                var replay = await PanelPostAsync(http, "submit", form);
+                Require(replay.GetProperty("isReplay").GetBoolean() && replay.GetProperty("submissionId").GetInt64() == submission,
+                    "Hosted replay changed identity.");
+            }
 
             var deadline = DateTime.UtcNow.AddSeconds(55);
             JsonElement trace;

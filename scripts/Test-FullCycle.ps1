@@ -1,9 +1,10 @@
 #requires -Version 7.4
-param([switch]$Routing, [switch]$HostedLoad, [ValidateSet(0,1,3)][int]$TestLabParts = 0, [switch]$TestLabHosted, [switch]$TestLabFailedDlr)
+param([switch]$Routing, [switch]$HostedLoad, [ValidateSet(0,1,3)][int]$TestLabParts = 0, [switch]$TestLabHosted, [switch]$TestLabFailedDlr, [switch]$TestLabInteractive)
 $ErrorActionPreference = 'Stop'
 if ($TestLabParts -and ($Routing -or $HostedLoad)) { throw 'Select only one test mode.' }
 if ($TestLabHosted -and !$TestLabParts) { throw 'Select -TestLabParts 1 or 3 for the hosted test.' }
 if ($TestLabFailedDlr -and (!$TestLabHosted -or $TestLabParts -ne 1)) { throw 'Failed DLR requires -TestLabHosted -TestLabParts 1.' }
+if ($TestLabInteractive -and (!$TestLabHosted -or $TestLabFailedDlr -or $TestLabParts -ne 1)) { throw 'Interactive lab requires -TestLabHosted -TestLabParts 1.' }
 $repo = Split-Path $PSScriptRoot -Parent
 $project = Join-Path $repo 'tests/Manual/IisDispatch'
 dotnet build $project -c Release -v:q
@@ -70,7 +71,7 @@ try {
     docker exec $rabbit rabbitmq-plugins enable rabbitmq_stream
     if ($LASTEXITCODE) { throw 'Streams unavailable.' }
     if ($TestLabParts) {
-        foreach ($port in 5221,5222,5223,5224,7213,7214) {
+        foreach ($port in @(5221,5222,5223,5224) + $(if ($TestLabInteractive) { 7211 } else { 7213,7214 })) {
             $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
             try { $listener.Start() } finally { $listener.Stop() }
         }
@@ -87,7 +88,7 @@ try {
             }
             @{ Name=$name; Port=$port; SubmitToken=$submit; DlrTokenSha256=(Get-LabHash $dlr); GatewayPort=5224 }
         }
-        Start-LabFixture SmsGateway.Admin 'https://localhost:7214' '/Admin/TestLab' @{ TestLab__ApiBaseUrl='https://localhost:7213' }
+        if (!$TestLabInteractive) { Start-LabFixture SmsGateway.Admin 'https://localhost:7214' '/Admin/TestLab' @{ TestLab__ApiBaseUrl='https://localhost:7213' } }
         $env:TESTLAB_FIXTURE_PROFILES = ConvertTo-Json -InputObject @($fixtures) -Compress
     }
     else {
@@ -114,7 +115,7 @@ try {
     if ($TestLabParts) {
         $prefix = if ($TestLabHosted) { '--lab-hosted' } else { '--lab' }
         $suffix = if ($TestLabParts -eq 1) { 'single' } else { 'multipart' }
-        $mode = if ($TestLabFailedDlr) { '--lab-hosted-failed' } else { "$prefix-$suffix" }
+        $mode = if ($TestLabInteractive) { '--lab-hosted-interactive' } elseif ($TestLabFailedDlr) { '--lab-hosted-failed' } else { "$prefix-$suffix" }
         dotnet run --project $project -c Release --no-build -- $mode
     } elseif ($HostedLoad) {
         $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($env:TX02_RABBIT_USER):$($env:TX02_RABBIT_PASSWORD)"))

@@ -332,3 +332,11 @@ Verification: `dotnet build SmsGateway.sln -c Release -v:minimal` — موفق،
 Runner همان رسید و همان payload با شناسهٔ رسید تازه را به Quorum اختصاصی بازپخش کرد و تا ثبت وضعیت `Duplicate` برای رسید دوم منتظر ماند. شمارش SQL برای رویداد معنایی، قصد بررسی مالی، برداشت و بازپرداخت هرکدام دقیقاً یک بود. اجرای دوبارهٔ همان operation بازپرداخت `posted=false` داد. Trace پنل DLR ناموفق، برداشت ۱۰ و یک بازپرداخت را برای همان قسمت نشان داد. سیاست بازپرداخت مصنوعی نسخه‌دار با تصمیم درخواست‌کننده و تأییدکنندهٔ مستقل از مسیر `SqlPartRefund` اعمال شد. آزمون از endpoint عمومی بازپرداخت عبور نکرد؛ محدودیت کنترل HTTP اعتبارنامهٔ آن باز است. سیاست موقت تسویه پاک شد و دادهٔ مصنوعی SQL برای ممیزی باقی ماند. سه شبیه‌ساز فقط روی loopback اجرا شدند؛ هیچ SMS واقعی و هیچ صف عملیاتی مصرف یا حذف نشد.
 
 پس از اجرا، `dotnet build SmsGateway.sln -c Release -v:q` با صفر هشدار/خطا، `dotnet test SmsGateway.sln -c Release --no-build -v:q` با ۲۴/۲۴ موفق، `pwsh -NoProfile -File scripts/Test-Architecture.ps1` موفق و `git diff --check` موفق بود. این آزمون، قطع سرویس در مرز ACK یا بازپرداخت از API عمومی را پوشش نمی‌دهد.
+
+## ارسال مستقیم از صفحهٔ باز Admin
+
+فرمان `pwsh -NoProfile -File scripts/Test-FullCycle.ps1 -TestLabParts 1 -TestLabHosted -TestLabInteractive` محیط موقت را به Admin موجود روی `https://localhost:7212/Admin/TestLab` متصل کرد. از خود صفحه یک متن تک‌بخشی مصنوعی پذیرفته شد: پذیرش ۲۰۰۲۳، قسمت ۲۰۰۷۷، رزرو ۱۰ IRR، انتشار تأییدشده، یک SubmitResponse پذیرفته، DLR تحویل‌شده با رسید `1F13E324-3776-4FFF-A960-DFC434CD55BD` و برداشت ۱۰. Runner ماندهٔ مشتری مصنوعی ۹۹۰ را تأیید کرد و همان شواهد در جدول و جزئیات Trace پنل مشاهده شد.
+
+Stream، Quorum و Redis کانتینرهای اختصاصی آزمون بودند و شبیه‌ساز فقط روی loopback اجرا شد؛ همه پس از آزمون پاک‌سازی شدند. API برای نمایش Trace این پذیرش با مشتری مصنوعی و بدون dispatch فعال، در حالت مشاهده دوباره اجرا شد. بنابراین صفحهٔ باز Trace نهایی را نشان می‌دهد، ولی ارسال جدید تا ایجاد محیط ایزولهٔ تازه فعال نیست. هیچ پیامک واقعی یا دست‌کاری صف عملیاتی انجام نشد.
+
+پس از توقف موقت Admin و API برای آزادشدن فایل‌های Release، `dotnet build SmsGateway.sln -c Release -v:q` با صفر هشدار/خطا، `dotnet test SmsGateway.sln -c Release --no-build -v:q` با ۲۴/۲۴ موفق، بررسی معماری و `git diff --check` موفق شدند. سپس هر دو سرویس برای نمایش همان Trace دوباره اجرا شدند.

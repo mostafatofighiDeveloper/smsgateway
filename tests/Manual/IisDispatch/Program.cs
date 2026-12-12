@@ -13,9 +13,10 @@ using SmsGateway.Domain;
 using SmsGateway.Infrastructure;
 
 var hostedLoad = args.Length==10 && args[0]=="--hosted-load";
-var labHosted = args is ["--lab-hosted-single"] or ["--lab-hosted-multipart"] or ["--lab-hosted-failed"];
+var labHosted = args is ["--lab-hosted-single"] or ["--lab-hosted-multipart"] or ["--lab-hosted-failed"] or ["--lab-hosted-interactive"];
 var failedDlr = args is ["--lab-hosted-failed"];
-var labParts = args is ["--lab-single"] or ["--lab-hosted-single"] or ["--lab-hosted-failed"] ? 1
+var interactiveLab = args is ["--lab-hosted-interactive"];
+var labParts = args is ["--lab-single"] or ["--lab-hosted-single"] or ["--lab-hosted-failed"] or ["--lab-hosted-interactive"] ? 1
     : args is ["--lab-multipart"] or ["--lab-hosted-multipart"] ? 3 : 0;
 var full = args is ["--full"] || labParts != 0;
 var routing = args is ["--routing", _];
@@ -85,7 +86,8 @@ try
     }
     var owner = Guid.NewGuid();
     var cycle = full ? new FullCycle(connectionString, observation, owner, user, password, token, labParts: labParts,
-        hostedSimulator: labHosted ? profiles[0] : null, failedHostedDlr: failedDlr, hostedDlrQueue: queue) : null;
+        hostedSimulator: labHosted ? profiles[0] : null, failedHostedDlr: failedDlr, hostedDlrQueue: queue,
+        interactiveLab: interactiveLab) : null;
     var parts = cycle == null ? await SeedAsync(observation, owner, token) : await cycle.AdmitAndPublishAsync();
     if (labHosted) return;
     var store = new SqlSubmitResultStore(connectionString);
